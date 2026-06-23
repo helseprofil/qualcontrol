@@ -53,6 +53,11 @@ readfiles <- function(cube.new = NULL,
         load_cubefile_to_duck(con = con, cubefile = cube.old, georecode = recode.old, newname = "oldcube")
       }
     }
+
+    init_qc_meta(con = con)
+    set_qc_meta(con = con, name = "general", key = "cubename", value = cubename)
+    set_qc_meta(con = con, name = "newcube", key = "filename", value = cube.new)
+    set_qc_meta(con = con, name = "oldcube", key = "filename", value = cube.old)
   } else {
     newcube <- oldcube <- NULL
 

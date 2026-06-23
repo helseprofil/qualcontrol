@@ -25,3 +25,51 @@ overwrite_duckdb_table <- function(d, tablename){
   cat("\n Overskriver", tablename, "i den lokale databasen")
   invisible(DBI::dbWriteTable(con, name = tablename, value = d, overwrite = TRUE))
 }
+
+#' @title init_qc_meta
+#' @description intiates metadata table for filenames etc.
+#' @param con connection
+#'
+#' @returns
+#' @export
+#'
+#' @examples
+init_qc_meta <- function(con) {
+  invisible(DBI::dbExecute(con, "
+    CREATE TABLE IF NOT EXISTS qc_meta (
+      name TEXT,
+      key TEXT,
+      value TEXT
+    )
+  "))
+}
+
+set_qc_meta <- function(con, name, key, value) {
+  DBI::dbExecute(con, sprintf("
+    DELETE FROM qc_meta
+    WHERE name = %s AND key = %s
+  ",
+                              DBI::dbQuoteString(con, name),
+                              DBI::dbQuoteString(con, key)
+  ))
+
+  DBI::dbExecute(con, sprintf("
+    INSERT INTO qc_meta VALUES (%s, %s, %s)
+  ",
+                              DBI::dbQuoteString(con, name),
+                              DBI::dbQuoteString(con, key),
+                              DBI::dbQuoteString(con, value)
+  ))
+}
+
+
+get_qc_meta <- function(con, name, key) {
+  DBI::dbGetQuery(con, sprintf("
+    SELECT value FROM qc_meta
+    WHERE name = %s AND key = %s
+  ",
+                               DBI::dbQuoteString(con, name),
+                               DBI::dbQuoteString(con, key)
+  ))$value
+}
+
