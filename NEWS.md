@@ -2,6 +2,8 @@
 
 - identify_coltypes use options to define misccols and censorparams
 - Implement duckdb to move data out of memory
+- Implement khtools
+    - Startup-script replaced with khtools functions
 
 # qualcontrol 1.4.2 (2026-06-22)
 1. Update internal data to get latest manual fixes in LKS-geocodes. 
