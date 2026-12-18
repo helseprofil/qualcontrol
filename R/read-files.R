@@ -46,7 +46,7 @@ readfiles <- function(cube.new = NULL,
   if(recode.new || recode.old) geo_recode_load(con = con, geoyear = geoyear)
 
   # Les inn ny og gammel kube
-  khtools::msg("Leser inn filer:")
+  khtools::msg("- Leser inn filer:")
   qc_file_load_and_format(con = con,
                           filename = cube.new,
                           recode = recode.new,
@@ -113,7 +113,7 @@ readfiles_checkargs <- function(cube.new, cube.old, recode.new, recode.old, comp
 qc_file_load_and_format <- function(con, filename, recode, tablename){
 
   if(is.null(filename)) return(invisible(NULL))
-  khtools::msg(sprintf("- %s = %s", tablename, filename))
+  khtools::msg(sprintf("-- %s = %s", tablename, filename))
 
   qc_file_load(con = con, filename = filename, tablename = tablename)
 

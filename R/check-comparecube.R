@@ -1,48 +1,244 @@
-#' @title comparecube_summary
+#' @title Oppsummer forskjeller mellom to kuber
 #' @description
-#' Generate a table estimating, for each strata by GEOniv/value column,
-#' the number of identical/different rows, new/expired censored observations,
-#' and mean/min/max diff / reldiff.
+#' Oppsummerer identiske og forskjellige observasjoner,
+#' endringer i prikking og statistikk for absolutte og
+#' relative differanser per GEOniv og verdikolonne.
 #'
-#' Uses [qualcontrol::qc_round_dt()] on the data to eliminate very marginal differences.
-#' @param dt comparecube
+#' Beregningen utføres i DuckDB. Nye rader utelates.
 #'
-#' @return a DT output table
+#' @param save Lagre resultat som CSV når QC-metadata finnes.
+#'
+#' @return Filtrerbar DT-tabell.
 #' @export
-comparecube_summary <- function(dt = comparecube, save = TRUE){
-  if(is.null(dt)){
-    cat("comparecube is NULL, no check performed")
-    return(invisible(NULL))
+comparecube_summary <- function(save = TRUE) {
+
+  qccon <- qc_connect()
+  on.exit(khtools::duckdb_disconnect(qccon), add = TRUE)
+  msg_qc_cubename(qccon)
+  table <- "comparecube"
+
+  if (!table %in% khtools::duckdb_get_tables(qccon)) {
+    stop(sprintf("Tabellen '%s' finnes ikke.", table), call. = FALSE)
   }
 
-  cubefile <- get_cubefilename(dt)
-  savepath <- get_table_savefolder(get_cubename(dt))
+  cols <- khtools::duckdb_get_columns(qccon, table)
+  required <- c("GEOniv", "newrow")
+  missing <- setdiff(required, cols)
 
-  if(is.null(dt)) return(invisible(NULL))
-  dt <- data.table::copy(dt[newrow == 0]) |> qc_round_dt() |> translate_geoniv()
-  diffvals <- gsub("_diff", "", grep("_diff$", names(dt), value = T))
-  tabvals <- c("Identical", "Different", "New_prikk", "Expired_prikk",
-               "Mean_diff", "Min_diff", "Max_diff",
-               "Mean_reldiff", "Min_reldiff", "Max_reldiff")
-  data.table::setkeyv(dt, c("GEOniv", data.table::key(dt)))
-  geolevels <- c("TOTAL", levels(dt$GEOniv))
-
-  out <- data.table::CJ(GEOniv = forcats::fct_inorder(geolevels),
-                        Value = forcats::fct_inorder(diffvals))
-  out[, (tabvals) := NA_real_]
-
-  for(geolevel in geolevels){
-    subset <- dt
-    if(geolevel != "TOTAL"){ subset <- subset[GEOniv == geolevel] }
-    summarise_diffvals(out, subset, diffvals, geolevel)
+  if (length(missing)) {
+    stop(sprintf("Manglende kolonner i '%s': %s", table, paste(missing, collapse = ", ")), call. = FALSE)
   }
 
-  if(save) save_table_output(table = out, savepath = savepath, cubefile = cubefile, suffix = "comparecube_summary")
-  nosearch <- grep("^GEOniv$|^Value$", names(out), invert = T, value = T)
+  diffvals <- sub("_diff$", "", grep("_diff$", cols, value = TRUE))
+  if (!length(diffvals)) stop("Ingen differansekolonner funnet.", call. = FALSE)
 
-  return(tab_output(out,
-                    nosearchcolumns = nosearch))
+  table_sql <- khtools::sql_quote_I(qccon, table)
+  geo_sql <- khtools::sql_quote_I(qccon, "GEOniv")
+  newrow_sql <- khtools::sql_quote_I(qccon, "newrow")
+  out <- vector("list", length(diffvals))
+
+  for (i in seq_along(diffvals)) {
+    value <- diffvals[[i]]
+    new <- paste0(value, "_new")
+    old <- paste0(value, "_old")
+    diff <- paste0(value, "_diff")
+    reldiff <- paste0(value, "_reldiff")
+    required_value <- c(new, old, diff)
+    missing_value <- setdiff(required_value, cols)
+
+    if (length(missing_value)) {
+      stop(sprintf("Manglende kolonner for '%s': %s", value, paste(missing_value, collapse = ", ")), call. = FALSE)
+    }
+
+    new_sql <- khtools::sql_quote_I(qccon, new)
+    old_sql <- khtools::sql_quote_I(qccon, old)
+    diff_sql <- khtools::sql_quote_I(qccon, diff)
+
+    # Samme avrundingsregler som qc_round_dt()
+    digits <- if (grepl("SPVFLAGG|RATE\\.n", value)) {
+      0L
+    } else if (grepl("TELLER|NEVNER", value)) {
+      1L
+    } else {
+      2L
+    }
+
+    # Avrund før sammenligning
+    rounded_new <- sprintf("ROUND(%s, %d)", new_sql, digits)
+    rounded_old <- sprintf("ROUND(%s, %d)", old_sql, digits)
+    rounded_diff <- sprintf("ROUND(%s, %d)", diff_sql, digits)
+
+    # Relative differanser avrundes til to desimaler
+    if (reldiff %in% cols) {
+
+      reldiff_sql <- sprintf("ROUND(%s, 2) AS reldiff", khtools::sql_quote_I(qccon, reldiff))
+      relative_sql <- "
+        ROUND(AVG(reldiff) FILTER (
+          WHERE diff <> 0
+            AND newval IS NOT NULL
+            AND oldval IS NOT NULL
+        ), 3) AS Mean_reldiff,
+
+        ROUND(MIN(reldiff) FILTER (
+          WHERE diff <> 0
+            AND newval IS NOT NULL
+            AND oldval IS NOT NULL
+        ), 3) AS Min_reldiff,
+
+        ROUND(MAX(reldiff) FILTER (
+          WHERE diff <> 0
+            AND newval IS NOT NULL
+            AND oldval IS NOT NULL
+        ), 3) AS Max_reldiff
+      "
+
+    } else {
+
+      reldiff_sql <- "NULL::DOUBLE AS reldiff"
+      relative_sql <- "
+        NULL::DOUBLE AS Mean_reldiff,
+        NULL::DOUBLE AS Min_reldiff,
+        NULL::DOUBLE AS Max_reldiff
+      "
+    }
+
+    # Endringer i prikking beregnes bare for SPVFLAGG
+    if (value == "SPVFLAGG") {
+
+      prikk_sql <- "
+        COUNT(*) FILTER (
+          WHERE newval > 0 AND oldval = 0
+        ) AS New_prikk,
+
+        COUNT(*) FILTER (
+          WHERE newval = 0 AND oldval > 0
+        ) AS Expired_prikk
+      "
+
+    } else {
+      prikk_sql <- "
+        NULL::BIGINT AS New_prikk,
+        NULL::BIGINT AS Expired_prikk
+      "
+    }
+
+    sql <- sprintf("
+      WITH rounded AS (
+        SELECT
+          %s AS GEOniv,
+          %s AS newval,
+          %s AS oldval,
+          %s AS diff,
+          %s
+        FROM %s WHERE %s = 0
+      )
+
+      SELECT
+        CASE
+          WHEN GROUPING(GEOniv) = 1 THEN 'T'
+          ELSE CAST(GEOniv AS VARCHAR)
+        END AS GEOniv,
+
+        COUNT(*) FILTER (
+          WHERE diff = 0
+        ) AS Identical,
+
+        COUNT(*) FILTER (
+          WHERE diff <> 0
+        ) AS Different,
+
+        %s,
+
+        ROUND(AVG(diff) FILTER (
+          WHERE diff <> 0
+            AND newval IS NOT NULL
+            AND oldval IS NOT NULL
+        ), 3) AS Mean_diff,
+
+        ROUND(MIN(diff) FILTER (
+          WHERE diff <> 0
+            AND newval IS NOT NULL
+            AND oldval IS NOT NULL
+        ), 3) AS Min_diff,
+
+        ROUND(MAX(diff) FILTER (
+          WHERE diff <> 0
+            AND newval IS NOT NULL
+            AND oldval IS NOT NULL
+        ), 3) AS Max_diff,
+
+        %s
+
+      FROM rounded
+
+      GROUP BY GROUPING SETS (
+        (),
+        (GEOniv)
+      )
+    ",
+                   geo_sql,
+                   rounded_new,
+                   rounded_old,
+                   rounded_diff,
+                   reldiff_sql,
+                   table_sql,
+                   newrow_sql,
+                   prikk_sql,
+                   relative_sql
+    )
+
+    out[[i]] <- data.table::as.data.table(
+      DBI::dbGetQuery(qccon, sql)
+    )
+
+    out[[i]][, Value := value]
+  }
+
+  out <- data.table::rbindlist(out, use.names = TRUE)
+
+  data.table::setcolorder(
+    out,
+    c(
+      "GEOniv",
+      "Value",
+      "Identical",
+      "Different",
+      "New_prikk",
+      "Expired_prikk",
+      "Mean_diff",
+      "Min_diff",
+      "Max_diff",
+      "Mean_reldiff",
+      "Min_reldiff",
+      "Max_reldiff"
+    )
+  )
+
+ out <- translate_geoniv(out)
+ out[, Value := factor(Value, levels = diffvals)]
+ data.table::setorder(out, GEOniv, Value)
+
+# Lagre bare dersom QC-metadata er tilgjengelige
+if (save && "qc_meta" %in% khtools::duckdb_get_tables(qccon)) {
+  cubename <- get_qc_meta(qccon, "general", "cubename")
+  filename <- get_qc_meta(qccon, "newcube", "filename")
+
+  if(length(cubename) == 1L && !is.na(cubename) && nzchar(cubename) &&
+     length(filename) == 1L && !is.na(filename) && nzchar(filename)) {
+
+    savepath <- get_table_savefolder(cubename)
+    cubefile <- tools::file_path_sans_ext(basename(filename))
+    save_table_output(table = out,
+                      savepath = savepath,
+                      cubefile = cubefile,
+                      suffix = "comparecube_summary")
+    }
+  }
+
+  return(tab_output(table = out,
+                    nosearchcolumns = setdiff(names(out), c("GEOniv", "Value"))))
 }
+
 
 #' @title diffvals_summary
 #' @description
@@ -168,56 +364,6 @@ diffvals_which_levels <- function(dt = comparecube, dim = "GEO", val = "sumTELLE
 }
 
 ## ---- HELPER FUNCTIONS ----
-
-#' @title summarise_diffvals
-#' @keywords internal
-#' @noRd
-#' @description
-#' Helper function for [qualcontrol::compare_diffrows()].
-#' For each strata by GEOniv/value column, calculates number of identical/different rows,
-#' new/expired censored observations, and mean/min/max diff / reldiff
-#' Calculates diffs by reference, no need to reassign.
-summarise_diffvals <- function(out,
-                               subset,
-                               diffvals,
-                               geolevel){
-
-  for(value in diffvals){
-    new <- paste0(value, "_new")
-    old <- paste0(value, "_old")
-    diff <- paste0(value, "_diff")
-    reldiff <- paste0(value, "_reldiff")
-    calculate_reldiff <- reldiff %in% names(subset)
-
-    identical <- subset[x == 0, .N, env = list(x = diff)]
-    different <- subset[x != 0, .N, env = list(x = diff)]
-
-    newprikk <- expprikk <- NA_real_
-    if(value == "SPVFLAGG"){
-      newprikk <- subset[x > 0 & y == 0, .N, env = list(x = new, y = old)]
-      expprikk <- subset[x == 0 & y > 0, .N, env = list(x = new, y = old)]
-    }
-
-
-    out[GEOniv == geolevel & Value == value, let(Identical = identical,
-                                              Different = different,
-                                              New_prikk = newprikk,
-                                              Expired_prikk = expprikk)]
-
-    if(different > 0){
-      diffdata <- subset[x != 0 & !is.na(y) & !is.na(z), env = list(x = diff, y = new, z = old)]
-      out[GEOniv == geolevel & Value == value, let(Mean_diff = round(mean(diffdata[[diff]], na.rm = T), 3),
-                                                   Min_diff = round(min(diffdata[[diff]], na.rm = T), 3),
-                                                   Max_diff = round(max(diffdata[[diff]], na.rm = T), 3))]
-    }
-
-    if(different > 0 & calculate_reldiff){
-      out[GEOniv == geolevel & Value == value, let(Mean_reldiff = round(mean(diffdata[[reldiff]], na.rm = T), 3),
-                                                   Min_reldiff = round(min(diffdata[[reldiff]], na.rm = T), 3),
-                                                   Max_reldiff = round(max(diffdata[[reldiff]], na.rm = T), 3))]
-    }
-  }
-}
 
 #' @title select_diffval_pri
 #' @keywords internal

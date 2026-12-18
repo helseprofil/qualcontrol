@@ -12,7 +12,7 @@
 #'
 #' @return Filtrerbar tabell med dekningsgrad per strata.
 #' @export
-check_coverage_strata <- function(dbname = NULL, table = NULL) {
+check_coverage_strata <- function(dbname = NULL, table = NULL, save = TRUE) {
 
   if (is.null(table)) table <- "newcube"
 
@@ -123,6 +123,13 @@ check_coverage_strata <- function(dbname = NULL, table = NULL) {
     out,
     c(by, "Kontrollkolonne", "N_totalt", "N_har_tall", "Dekningsgrad_prosent")
   )
+
+  if(save){
+    filename <- get_qc_meta(qccon, "newcube", "filename")
+    cube <- get_qc_meta(qccon, "general", "cubename")
+    savepath <- get_table_savefolder(cube)
+    save_table_output(table = out, savepath = savepath, cubefile = filename, suffix = "dekningsgrad")
+  }
 
   for (col in by) data.table::set(out, j = col, value = as.factor(out[[col]]))
 

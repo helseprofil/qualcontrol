@@ -462,13 +462,14 @@ split_kommuneniv <- function(data){
 #' @noRd
 translate_geoniv <- function(dt){
   if("GEOniv" %notin% names(dt)) stop("GEOniv column not present")
-  dt <- data.table::copy(dt)[, let(GEOniv = factor(data.table::fcase(GEOniv == "L", "Land",
+  dt <- data.table::copy(dt)[, let(GEOniv = factor(data.table::fcase(GEOniv == "T", "Total",
+                                                                     GEOniv == "L", "Land",
                                                                      GEOniv == "F", "Fylke",
                                                                      GEOniv == "K", "Kommune",
                                                                      GEOniv == "k", "Kommune",
                                                                      GEOniv == "B", "Bydel",
                                                                      GEOniv == "V", "Levekaar"),
-                                                   levels = c("Land", "Fylke", "Kommune", "Bydel", "Levekaar")))]
+                                                   levels = c("Total", "Land", "Fylke", "Kommune", "Bydel", "Levekaar")))]
   dt[, let(GEOniv = forcats::fct_drop(GEOniv))]
 
   return(dt)
@@ -499,7 +500,7 @@ update_qcyear <- function(year = NULL){
 #' @noRd
 #' @keywords internal
 save_table_output <- function(table, savepath, cubefile, suffix){
-  suffix <- add_csv(suffix)
+  suffix <- paste0("dekningsgrad.csv")
   capture.output(archive_old_files(savepath, pattern = suffix))
   filename <- paste0(cubefile, "_", suffix)
   data.table::fwrite(table, file.path(savepath, filename), sep = ";")
@@ -526,7 +527,9 @@ qc_round_dt <- function(dt){
 
 #' @title qc_round_sql
 #' @description
-#' Genererer SELECT med samme avrundingsregler som gamle qc_round().
+#' Genererer SELECT med samme antall desimaler som gamle qc_round(),
+#' men bruker DuckDBs ROUND(), som avrunder halvverdier bort fra null
+#' i stedet for R sin round half to even.
 #' Avrunder bare ved eksport, uten å endre DuckDB-tabellen.
 #'
 #' @inheritParams make_flagged_cubes con
