@@ -1,213 +1,372 @@
+# COMPARE
 #' @title make_comparecube
-#'
-#' @param cube.new new file, default = newcube
-#' @param cube.old old file, default = oldcube. Can be NULL.
-#' @param outliers should outliers be flagged using [qualcontrol::flag_outliers()]?
-#' @param dumps which files to save, defaults to getOption("qualcontrol.dumps"). For no dumps, set to NULL.
-#' @param overwrite should existing files (exact filename) be overwritten?
-#'
-#' @returns flagged cube objects, comparecube, and saved csv-files if requested.
+#' @description
+#' Oppretter flaggede kuber og sammenligner ny og gammel kube.
+#' Eksporterer valgte tabeller til CSV dersom dumps er angitt.
+#' @param con DuckDB-tilkobling.
+#' @param outliers Skal ekstremverdier beregnes? Standard TRUE.
+#' @param dumps Tabeller som skal eksporteres til CSV.
+#'   NULL betyr ingen eksport.
+#' @return Usynlig NULL.
 #' @export
-make_comparecube <- function(cube.new = newcube,
-                             cube.old = oldcube,
-                             outliers = TRUE,
-                             dumps = getOption("qualcontrol.dumps")){
+make_comparecube <- function(con, outliers = TRUE, dumps = getOption("qualcontrol.dumps")){
 
-  newcube_flag <- oldcube_flag <- comparecube <- outlierval <- NULL
-  colinfo <- identify_coltypes(cube.new, cube.old)
-  if(outliers) outlierval <- select_outlier_pri(cube.new, cube.old, colinfo)
+  # Opprett flaggede kuber
+  make_flagged_cubes(con = con, outliers = outliers)
+  has_old <- khtools::duckdb_table_exists(con, "oldcube_flag")
 
-  cube.new <- exclude_lks_for_compare(cube.new)
-  cube.old <- exclude_lks_for_compare(cube.old)
-  add_totals_for_missing_dims(dt = cube.new, ref = cube.old, dimlist = colinfo$expdims)
-  add_totals_for_missing_dims(dt = cube.old, ref = cube.new, dimlist = colinfo$newdims)
-  colinfo <- identify_coltypes(cube.new, cube.old) # update after adding missing dims
-
-  newcube_flag <- flag_rows(cube.new, cube.old, colinfo, "newrow")
-  if(outliers && !is.na(outlierval)){
-    newcube_flag <- flag_outliers(newcube_flag, outlierval)
-    data.table::setattr(newcube_flag, "outlier", outlierval)
+  if(!has_old){
+    khtools::duckdb_drop_tables(con, "comparecube")
+    save_cube_dumps(con = con, dumps = dumps)
+    return(invisible(NULL))
   }
 
-  if(!is.null(cube.old)){
-    oldcube_flag <- flag_rows(cube.new, cube.old, colinfo, "exprow")
-    if(outliers && !is.na(outlierval)){
-      oldcube_flag <- flag_outliers(oldcube_flag, outlierval)
-      add_prev_outlier(newcube_flag, oldcube_flag, colinfo)
-      data.table::setattr(oldcube_flag, "outlier", outlierval)
-      data.table::setattr(newcube_flag, "comparison", get_cubefilename(cube.old))
+  colinfo <- identify_coltypes(khtools::duckdb_get_columns(con, "newcube_flag"),
+                               khtools::duckdb_get_columns(con, "oldcube_flag"))
+
+
+  # Kobling, diffberegning og formattering av comparecube
+  dims <- colinfo$commondims
+  vals <- colinfo$commonvals
+
+  if(!length(dims)) stop("Ingen felles dimensjoner", call. = FALSE)
+
+  join_sql <- paste(sprintf("n.%s IS NOT DISTINCT FROM o.%s",
+                            khtools::sql_quote_I(con, dims), khtools::sql_quote_I(con, dims)),
+                    collapse = " AND ")
+
+  idcols <- unique(c("GEOniv", "newrow", dims))
+  id_sql <- sprintf("n.%s", khtools::sql_quote_I(con, idcols))
+
+  # Felles verdikolonner med suffix
+  newcols <- sprintf("n.%s AS %s",
+                     khtools::sql_quote_I(con, vals),
+                     khtools::sql_quote_I(con, paste0(vals, "_new")))
+
+  oldcols <- sprintf("o.%s AS %s",
+                     khtools::sql_quote_I(con, vals),
+                     khtools::sql_quote_I(con, paste0(vals, "_old")))
+
+  # Absolutte og relative differanser
+  diff_sql <- character()
+  diffcols <- character()
+  difforder <- character()
+
+  for (val in vals) {
+    new <- khtools::sql_quote_I(con, paste0(val, "_new"))
+    old <- khtools::sql_quote_I(con, paste0(val, "_old"))
+    diff <- khtools::sql_quote_I(con, paste0(val, "_diff"))
+
+    diff_sql <- c(diff_sql, sprintf(
+    "CASE WHEN %s IS NULL AND %s IS NULL THEN 0 ELSE %s - %s END AS %s",
+      new, old,
+      new, old,
+      diff))
+
+    diffcols <- c(diffcols, paste0(val, "_diff"))
+    difforder <- c(difforder, paste0(val, "_diff"))
+
+    if (!val %in% c("SPVFLAGG", "RATE.n", "RATE.n_uprikk")) {
+      reldiff <- khtools::sql_quote_I(con, paste0(val, "_reldiff"))
+      diff_sql <- c(diff_sql, sprintf(
+      "CASE WHEN %s IS NULL AND %s IS NULL THEN 1 ELSE %s / NULLIF(%s, 0) END AS %s",
+      new, old,
+      new, old,
+      reldiff))
+
+      difforder <- c(difforder, paste0(val, "_reldiff"))
     }
-    comparecube <- combine_cubes(newcube_flag, oldcube_flag, colinfo)
   }
 
-  newcube_flag <<- newcube_flag
-  oldcube_flag <<- oldcube_flag
-  comparecube <<- comparecube
-
-  if(!is.null(dumps)){
-    generate_qcfolders(get_cubename(cube.new), year = getOption("qualcontrol.year"))
-    savepath <- get_dump_folder(cubename = get_cubename(newcube_flag))
-    archive_old_files(savepath, ".csv")
-    for(dump in dumps){
-      save_dump(dump,
-                newcube_flag = newcube_flag,
-                oldcube_flag = oldcube_flag,
-                comparecube = comparecube,
-                path = savepath)
-    }
+  # Marker rader med minst én differanse > 0.1
+  anydiff_sql <- if(length(diffcols)){
+    sprintf("CASE WHEN %s THEN 1 ELSE 0 END AS %s",
+      paste(sprintf("ABS(%s) > 0.1", khtools::sql_quote_I(con, diffcols)), collapse = " OR "),
+      khtools::sql_quote_I(con, "any_diffs")
+    )
+  } else {
+    "0 AS any_diffs"
   }
+
+  # Eksplisitt kolonnerekkefølge
+  valueorder <- as.vector(rbind(paste0(vals, "_new"), paste0(vals, "_old")))
+  colorder <- c(idcols, valueorder, difforder, "any_diffs")
+
+  # Koble sammen kubene
+  joined_sql <- sprintf(
+    "SELECT %s FROM %s AS n
+    LEFT JOIN %s AS o
+    ON %s",
+    paste(c(id_sql, newcols, oldcols), collapse = ",\n"),
+    khtools::sql_quote_I(con, "newcube_flag"),
+    khtools::sql_quote_I(con, "oldcube_flag"),
+    join_sql
+  )
+
+  # Beregn differanser
+  diff_select <- if(length(diff_sql)) {
+    sprintf("SELECT *, %s FROM joined",
+            paste(diff_sql, collapse = ",\n"))
+  } else {
+    "SELECT * FROM joined"
+  }
+
+  # Endelig SQL med eksplisitt kolonnerekkefølge
+  sql <- sprintf(
+    "WITH joined AS (%s),
+   differences AS (%s),
+   flagged AS (SELECT *, %s FROM differences)
+   SELECT %s FROM flagged",
+    joined_sql,
+    diff_select,
+    anydiff_sql,
+    paste(khtools::sql_quote_I(con, colorder), collapse = ", ")
+  )
+
+  khtools::duckdb_drop_tables(con, "comparecube")
+  khtools::duckdb_create_new_table(con, "comparecube", sql)
+
+  save_cube_dumps(con = con, dumps = dumps)
+  invisible(NULL)
 }
 
-#' @title select_outlier_pri
+
+# FLAGGEDE KUBER ----
+
+#' @title make_flagged_cubes
+#'
+#' @description
+#' Oppretter newcube_flag og eventuelt oldcube_flag i DuckDB.
+#'
+#' Tilpasser dimensjoner mellom ny og gammel kube, identifiserer
+#' nye og utgåtte dimensjonsnivåer og beregner eventuelt ekstremverdier.
+#'
+#' Dersom oldcube ikke finnes, opprettes bare newcube_flag.
+#'
+#' @inheritParams comparecube con outliers
+#' @return Usynlig NULL. Oppretter tabeller i DuckDB.
 #' @keywords internal
 #' @noRd
-#' @description
-#' Selects first available from MEIS > RATE > SMR > MALTALL.
-#' - If cube.old = NULL, the outlier is selected from colinfo$vals.new
-#' - If cube.old is provided, outlier is selected from colinfo$commoncols,
-#' to ensure the same value column is used for both files.
-#' @export
-select_outlier_pri <- function(cube.new,
-                               cube.old = NULL,
-                               colinfo){
-  if(is.null(cube.new)) stop("'cube.new' must be provided")
-  onlynew <- ifelse(is.null(cube.old), "yes", "no")
-
-  valuecolumns <- switch(onlynew,
-                         yes = colinfo$vals.new,
-                         no = colinfo$commonvals)
-
-  outlier <- data.table::fcase("MEIS" %in% valuecolumns, "MEIS",
-                               "RATE" %in% valuecolumns, "RATE",
-                               "SMR" %in% valuecolumns, "SMR",
-                               "MALTALL" %in% valuecolumns, "MALTALL",
-                               default = NA)
-  return(outlier)
-}
-
-exclude_lks_for_compare <- function(dt){
-  if(is.null(dt)) return(invisible(NULL))
-  if("V" %in% unique(dt$GEOniv)){
-    dt <- dt[GEOniv != "V"]
-    dt[, GEOniv := droplevels(GEOniv)]
+make_flagged_cubes <- function(con, outliers = TRUE) {
+  if (!khtools::duckdb_table_exists(con, "newcube")) {
+    stop("newcube finnes ikke i DuckDB", call. = FALSE)
   }
-  return(dt)
+
+  khtools::msg("Flagger nye rader og ekstremverdier:")
+
+  has_old <- khtools::duckdb_table_exists(con, "oldcube")
+  colinfo <- if(has_old){
+    identify_coltypes(khtools::duckdb_get_columns(con, "newcube"),
+                      khtools::duckdb_get_columns(con, "oldcube"))
+    } else {
+    identify_coltypes(khtools::duckdb_get_columns(con, "newcube"))
+  }
+
+  outlierval <- select_outliercol(colinfo)
+  flagcubeprep <- prepare_cube_flags(con = con, colinfo = colinfo, has_old = has_old)
+
+  khtools::msg("- newcube_flag")
+  sql <- sprintf("SELECT n.*, %s AS newrow
+                 FROM (SELECT *%s FROM newcube) n",
+                 flagcubeprep$newrow_sql, flagcubeprep$newcols_sql)
+  khtools::duckdb_drop_tables(con, "newcube_flag")
+  khtools::duckdb_create_new_table(con, "newcube_flag", sql)
+
+  if(has_old) {
+    khtools::msg("- oldcube_flag")
+    sql <- sprintf("SELECT o.*, %s AS exprow
+                   FROM (SELECT *%s FROM oldcube) o",
+                   flagcubeprep$exprow_sql, flagcubeprep$oldcols_sql
+    )
+    khtools::duckdb_drop_tables(con, "oldcube_flag")
+    khtools::duckdb_create_new_table(con, "oldcube_flag", sql)
+  } else {
+    khtools::duckdb_drop_tables(con, "oldcube_flag")
+  }
+
+  # Oppdater colinfo bare dersom dimensjoner er lagt til
+  if (has_old && (nzchar(flagcubeprep$newcols_sql) || nzchar(flagcubeprep$oldcols_sql))) {
+    colinfo <- identify_coltypes(
+      khtools::duckdb_get_columns(con, "newcube_flag"),
+      khtools::duckdb_get_columns(con, "oldcube_flag")
+    )
+  }
+
+  if (outliers && !is.na(outlierval)) {
+    split_geoniv(con, "newcube_flag")
+    flag_outliers(con = con, source = "newcube_flag", outlierval = outlierval, dims = colinfo$dims.new, change = FALSE)
+    add_change(con = con, source = "newcube_flag", outlierval = outlierval, dims = colinfo$dims.new)
+    flag_outliers(con = con, source = "newcube_flag", outlierval = outlierval, dims = colinfo$dims.new, change = TRUE)
+
+    if (has_old) {
+      split_geoniv(con, "oldcube_flag")
+      flag_outliers(con = con, source = "oldcube_flag", outlierval = outlierval, dims = colinfo$dims.old, change = FALSE)
+      add_change(con = con, source = "oldcube_flag", outlierval = outlierval, dims = colinfo$dims.old)
+      flag_outliers(con = con, source = "oldcube_flag", outlierval = outlierval, dims = colinfo$dims.old, change = TRUE)
+      identify_new_outlier(con = con, newtable = "newcube_flag", oldtable = "oldcube_flag", dims = colinfo$commondims)
+    }
+  }
+  invisible(NULL)
 }
 
-#' @title flag_rows
+
 #' @keywords internal
-#' @description
-#' Flags the new data file for new rows (not in the old file), and the old data file for expired rows (not in the new file).
-#' @param cube.new new data file
-#' @param cube.old old data file
-#' @param colinfo list generated with [qualcontrol::identify_coltypes(cube.new, cube.old)]
-#' @param flag one of "newrow" or "exprow", corresponding to which type of column should be flagged.
-#'
-#' @return flagged data file
-#' @examples
-#' # flag_rows(cube.new, cube.old, colinfo, "newrow")
-#' # flag_rows(cube.new, cube.old, colinfo, "exprow")
-flag_rows <- function(cube.new, cube.old = NULL, colinfo, flag = c("newrow", "exprow")){
+#' @noRd
+prepare_cube_flags <- function(con, colinfo, has_old) {
 
-  flag <- match.arg(flag)
-  if(flag == "newrow" & is.null(cube.new)) stop("cube.new cannot be NULL when flag = 'newrow'")
-  if(flag == "newrow" & is.null(cube.old)) return(data.table::copy(cube.new)[, let(newrow = 1L)])
-  if(flag == "exprow" & any(is.null(cube.new), is.null(cube.old))) stop("cube.new and cube.old cannot be NULL when flag = 'exprow'")
+  totals.new <- list()
+  totals.old <- list()
+  newcols_sql <- ""
+  oldcols_sql <- ""
+  newrow_sql <- "1"
+  exprow_sql <- "1"
 
-  dt <- switch(flag,
-               newrow = data.table::copy(cube.new),
-               exprow = data.table::copy(cube.old))
-  ref <- switch(flag,
-                newrow = data.table::copy(cube.old),
-                exprow = data.table::copy(cube.new))
+  if (has_old) {
 
-  dt[, (flag) := 0L]
+    for (dim in colinfo$expdims) {
+      sql <- sprintf("SELECT DISTINCT %s FROM oldcube", khtools::sql_quote_I(con, dim))
+      values <- data.table::as.data.table(DBI::dbGetQuery(con, sql))
+      total <- find_total(values, dim)
 
-  for(dim in colinfo$commondims){
-    flaglevels <- unique(ref[[dim]])
-    dt[x %notin% flaglevels, (flag) := 1L, env = list(x = dim)]
+      if (length(total) != 1L || is.na(total)) {
+        stop(sprintf("Dimensjonen %s mangler i newcube, og oldcube har ikke noen totalverdi", dim), call. = FALSE)
+      }
+      totals.new[[dim]] <- total
+    }
+
+    types.old <- khtools::duckdb_get_column_types(con, "oldcube")
+    newcube_totals <- vapply(names(totals.new), function(dim) {
+      sprintf("CAST(%s AS %s) AS %s",
+              as.character(DBI::dbQuoteLiteral(con, totals.new[[dim]])),
+              types.old[[dim]],
+              khtools::sql_quote_I(con, dim))
+    }, character(1))
+
+    if (length(newcube_totals)) {
+      newcols_sql <- sprintf(", %s", paste(newcube_totals, collapse = ", "))
+    }
+
+    for (dim in colinfo$newdims) {
+      sql <- sprintf("SELECT DISTINCT %s FROM newcube", khtools::sql_quote_I(con, dim))
+      values <- data.table::as.data.table(DBI::dbGetQuery(con, sql))
+      total <- find_total(values, dim)
+
+      if (length(total) != 1L || is.na(total)) {
+        stop(sprintf("Dimensjonen %s mangler i oldcube, og newcube har ikke noen totalverdi", dim), call. = FALSE)
+      }
+      totals.old[[dim]] <- total
+    }
+
+    types.new <- khtools::duckdb_get_column_types(con, "newcube")
+    oldcube_totals <- vapply(names(totals.old), function(dim) {
+      sprintf("CAST(%s AS %s) AS %s",
+              as.character(DBI::dbQuoteLiteral(con, totals.old[[dim]])),
+              types.new[[dim]],
+              khtools::sql_quote_I(con, dim))
+    }, character(1))
+
+    if (length(oldcube_totals)) {
+      oldcols_sql <- sprintf(", %s", paste(oldcube_totals, collapse = ", "))
+    }
+
+    commondims <- union(colinfo$commondims, c(names(totals.new), names(totals.old)))
+
+    join_sql <- paste(
+      sprintf("n.%s IS NOT DISTINCT FROM o.%s",
+              khtools::sql_quote_I(con, commondims),
+              khtools::sql_quote_I(con, commondims)),
+      collapse = " AND "
+    )
+
+    newrow_sql <- sprintf(
+      "CASE WHEN EXISTS (
+         SELECT 1 FROM (SELECT *%s FROM oldcube) o
+         WHERE %s
+       ) THEN 0 ELSE 1 END",
+      oldcols_sql, join_sql
+    )
+
+    exprow_sql <- sprintf(
+      "CASE WHEN EXISTS (
+         SELECT 1 FROM newcube_flag n
+         WHERE %s
+       ) THEN 0 ELSE 1 END",
+      join_sql
+    )
   }
 
-  return(dt)
+  list(
+    newcols_sql = newcols_sql,
+    oldcols_sql = oldcols_sql,
+    newrow_sql = newrow_sql,
+    exprow_sql = exprow_sql
+  )
+}
+
+#' @title split_geoniv
+#' @description
+#' Deler kommunenivået i store (K) og små (k) kommuner
+#' basert på befolkningsvekter.
+#'
+#' Kommunekoder som slutter på 99 beholdes som K.
+#' Øvrige geografiske nivåer endres ikke.
+#'
+#' @inheritParams qc_file_load_and_format con tablename
+#' @return Usynlig NULL.
+#' @keywords internal
+#' @noRd
+split_geoniv <- function(con, tablename){
+
+  sql <- sprintf(
+    "UPDATE %s
+     SET GEOniv = CASE
+       WHEN WEIGHTS < 10000
+         AND RIGHT(GEO, 2) <> '99'
+       THEN 'k'
+       ELSE 'K'
+     END
+     WHERE GEOniv IN ('K', 'k')",
+    khtools::sql_quote_I(con, tablename)
+  )
+
+  invisible(DBI::dbExecute(con, sql))
 }
 
 #' @title flag_outliers
+#' @description Beregner vektede kvantilgrenser og flagger ekstremverdier i DuckDB.
+#' @inheritParams comparecube con
+#' @param source Kildetabell i DuckDB.
+#' @param outlierval Verdikolonne for ekstremverdiberegning.
+#' @param dims dimensjonskolonner i for gruppering
+#' @param change Beregn ekstremverdier for endringsvariabelen.
+#' @return Usynlig NULL. Oppdaterer kildetabellen.
 #' @keywords internal
 #' @noRd
-#' @description
-#' Adds information related to outliers, defined as values outside the interval:
-#' 'weighted 25.percentile - 1.5IQR, weighted 75.percentile + 1.5IQR'
-#' Also adds change value (if > 1 unique year) and change outliers.
-#' @param cube data file
-#' @param outlierval Which value is used to detect outliers? Selected with [qualcontrol::select_outlier_pri()]
-#' @return cube with outlier information
-flag_outliers <- function(cube, outlierval){
-  dt <- data.table::copy(cube)
-  split_kommuneniv(dt)
-  dims <- setdiff(names(dt)[names(dt) %in% getOption("qualcontrol.alldimensions")], "AAR")
-  keyvars <- c(dims, "AAR")
-  data.table::setkeyv(dt, keyvars)
+flag_outliers <- function(con, source, outlierval, dims, change = FALSE) {
 
-  dt <- add_outlier(dt, val = outlierval, by = dims, change = FALSE)
-  dt <- add_changeval(dt, val = outlierval, by = dims)
-  dt <- add_outlier(dt, val = outlierval, by = dims, change = TRUE)
-  return(dt)
-}
+  val <- if (change) paste0("change_", outlierval) else outlierval
+  prefix <- if (change) "change_" else ""
 
-#' @title add_changeval
-#' @keywords internal
-#' @noRd
-#' @description
-#' Adds a change varible for a selected value columns. Change is defined as value/last value, with
-#' last observation carried forward to get the change from last non-missing value within the strata.
-#'
-#' Before calculating the change score, the data is sorted by the by columns and "AAR" to get the correct
-#' order within each strata.
-#'
-#' If < 2 unique years in the data file, nothing is done.
-#'
-#' To avoid change values of Inf, when the previous value was 0, this is replaced with
-#' half of the minimum non-zero value in the data set
-#' @param dt data file ordered by
-#' @param val value column to calculate change from
-#' @param by dimensions to group the change value by
-add_changeval <- function(dt, val, by){
-  if(length(unique(dt$AAR)) < 2) return(dt)
-  if(!all.equal(data.table::key(dt), c(by, "AAR"))) data.table::setkeyv(dt, c(by, "AAR"))
-  changevalue <- paste0("change_", val)
-  min_nonzeroval <- collapse::fmin(data.table::fifelse(dt[[val]] != 0, dt[[val]], NA_real_))
-  g <- collapse::GRP(dt, by)
+  if(change){
+    years <- DBI::dbGetQuery(con, sprintf(
+      "SELECT COUNT(DISTINCT AAR) AS n FROM %s", khtools::sql_quote_I(con, source)))$n
+    if(years < 2L) return(invisible(NULL))
+  }
 
-  dt[, (changevalue) := collapse::flag(dt[[val]], g = g)]
-  dt[, (changevalue) := zoo::na.locf(x, na.rm = F), by = by, env = list(x = changevalue)]
-  dt[x == 0, x := min_nonzeroval/2, env = list(x = changevalue)]
-  dt[, y := 100*(x/y-1), env = list(x = val, y = changevalue)]
-  return(dt)
-}
+  by <- unique(sub("^GEO$", "GEOniv", setdiff(dims, "AAR")))
+  cols <- unique(c(by, "WEIGHTS", val))
 
-#' @title add_outlier
-#' @keywords internal
-#' @noRd
-#' @description
-#' Add weighted quantiles and outlier information.
-#'
-#' If change data is requested and there are < 2 unique years in the data file, nothing is done.
-#' @param dt data file
-#' @param val the value used for outlier detection
-#' @param by All dimensions except AAR
-#' @param change TRUE/FALSE, should outliers be detected based on the original or the change value
-#' @return dt
-add_outlier <- function(dt, val, by, change = FALSE){
+  sql <- sprintf(
+    "SELECT %s FROM %s WHERE GEOniv IS NOT NULL",
+    paste(khtools::sql_quote_I(con, cols), collapse = ", "),
+    khtools::sql_quote_I(con, source)
+  )
 
-  if(isTRUE(change) && length(unique(dt$AAR)) < 2) return(dt)
-  if(isTRUE(change)) val <- paste0("change_", val)
+  dt <- data.table::as.data.table(DBI::dbGetQuery(con, sql))
+  if(!nrow(dt)) return(invisible(NULL))
 
-  dt <- dt[!is.na(GEOniv)]
-
-  by <- sub("^GEO$", "GEOniv", by)
-  g <- collapse::GRP(dt, by)
-
-  w <- dt$WEIGHTS
+  g <- collapse::GRP(dt, by = by)
+  w <- dt[["WEIGHTS"]]
 
   cutoffs <- collapse::fmutate(
     g[["groups"]],
@@ -216,159 +375,295 @@ add_outlier <- function(dt, val, by, change = FALSE){
     wq50 = collapse::fnth(dt[[val]], n = 0.50, g = g, w = w, ties = 1),
     wq75 = collapse::fnth(dt[[val]], n = 0.75, g = g, w = w, ties = 1),
     MAX = collapse::fmax(dt[[val]], g = g),
-    LOW = wq25 - 1.5*(wq75-wq25),
-    HIGH = wq75 + 1.5*(wq75-wq25),
-    OUTLIER = 0
+    LOW = wq25 - 1.5 * (wq75 - wq25),
+    HIGH = wq75 + 1.5 * (wq75 - wq25)
   )
 
-  lowcutoff <- "LOW"
-  highcutoff <- "HIGH"
-  outliercol <- "OUTLIER"
+  data.table::setDT(cutoffs)
 
-  if(isTRUE(change)){
-    namechange <- names(cutoffs)[-which(names(cutoffs) %in% by)]
-    data.table::setnames(cutoffs, namechange, paste0("change_", namechange))
-    lowcutoff <- paste0("change_", lowcutoff)
-    highcutoff <- paste0("change_", highcutoff)
-    outliercol <- paste0("change_", outliercol)
+  if(change) {
+    cols <- setdiff(names(cutoffs), by)
+    data.table::setnames(cutoffs, cols, paste0(prefix, cols))
   }
 
-  dt <- collapse::join(dt, cutoffs, on = by, verbose = 0, overid = 2)
-  dt[x > y, (outliercol) := 1, env = list(x = val, y = highcutoff)]
-  dt[x < y, (outliercol) := 1, env = list(x = val, y = lowcutoff)]
+  rm(dt, g, w)
+  gc(verbose = FALSE)
 
-  return(dt)
+  tmp <- paste0(source, "_quantiles_tmp")
+  on.exit(khtools::duckdb_drop_tables(con, tmp), add = TRUE)
+  khtools::duckdb_write_table(con = con, tablename = tmp, data = cutoffs, temp = TRUE)
+  khtools::duckdb_merge_tables(con = con, mergeto = source, mergefrom = tmp, join_cols = by, .silent = T)
+
+  outliercol <- paste0(prefix, "OUTLIER")
+  low <- paste0(prefix, "LOW")
+  high <- paste0(prefix, "HIGH")
+  khtools::duckdb_ensure_columns(con, source, stats::setNames("INTEGER", outliercol))
+
+  sql <- sprintf(
+  "UPDATE %s
+  SET %s = CASE WHEN %s < %s OR %s > %s THEN 1 ELSE 0 END",
+    khtools::sql_quote_I(con, source),
+    khtools::sql_quote_I(con, outliercol),
+    khtools::sql_quote_I(con, val),
+    khtools::sql_quote_I(con, low),
+    khtools::sql_quote_I(con, val),
+    khtools::sql_quote_I(con, high)
+  )
+
+  invisible(DBI::dbExecute(con, sql))
+  invisible(NULL)
 }
 
-#' @title add_prev_outlier
-#' @keywords internal
-#' @noRd
+#' @title add_change
 #' @description
-#' Adds information regarding new/old outliers to newcube_flag.
-#' @param newcube_flag newcube_flag
-#' @param oldcube_flag oldcube_flag
-#' @param colinfo list generated with [qualcontrol::identify_coltypes(cube.new, cube.old)]
-#' @return newcube_flag with previous outlier column
-add_prev_outlier <- function(newcube_flag,
-                             oldcube_flag,
-                             colinfo){
-
-  newcube_flag[oldcube_flag, let(PREV_OUTLIER = i.OUTLIER), on = colinfo[["commondims"]]]
-  newcube_flag[, let(NEW_OUTLIER = 0L)]
-  newcube_flag[OUTLIER == 1 & (is.na(PREV_OUTLIER | PREV_OUTLIER == 0)), let(NEW_OUTLIER = 1L)]
-
-  if("change_OUTLIER" %in% names(newcube_flag) && "change_OUTLIER" %in% names(oldcube_flag)){
-    newcube_flag[oldcube_flag, let(change_PREV_OUTLIER = i.change_OUTLIER), on = colinfo[["commondims"]]]
-    newcube_flag[, let(change_NEW_OUTLIER = 0L)]
-    newcube_flag[change_OUTLIER == 1 & (is.na(change_PREV_OUTLIER | change_PREV_OUTLIER == 0)), let(change_NEW_OUTLIER = 1L)]
-  }
-
-  data.table::setcolorder(newcube_flag, c(grep("change_", names(newcube_flag), invert = T, value = T),
-                                          grep("change_", names(newcube_flag), value = T)))
-
-}
-
-#' @title combine_cubes
+#' Beregner prosentvis endring fra siste tilgjengelige verdi
+#' innen hver dimensjonskombinasjon, sortert etter AAR.
+#' @inheritParams flag_outliers con source outlierval dims
+#' @return Usynlig NULL. Legger til change_<outlierval> i kildetabellen.
 #' @keywords internal
 #' @noRd
-#' @param newcube_flag newcube_flag generated by [qualcontrol::flag_rows()] and [qualcontrol::flag_outliers]
-#' @param oldcube_flag oldcube_flag generated by [qualcontrol::flag_rows()] and [qualcontrol::flag_outliers]
-#' @param colinfo list generated with [qualcontrol::identify_coltypes(cube.new, cube.old)]
+add_change <- function(con, source, outlierval, dims) {
+
+  table <- khtools::sql_quote_I(con, source)
+  val <- khtools::sql_quote_I(con, outlierval)
+  changeval <- khtools::sql_quote_I(con, paste0("change_", outlierval))
+
+  # Ingen endringsberegning ved bare ett år
+  sql <- sprintf("SELECT COUNT(DISTINCT AAR) AS n FROM %s", table)
+  if (DBI::dbGetQuery(con, sql)$n < 2L) return(invisible(NULL))
+
+  # Alle dimensjoner unntatt AAR
+  dims <- setdiff(dims, "AAR")
+  partition <- paste(khtools::sql_quote_I(con, dims), collapse = ", ")
+
+  # Minste ikke-nullverdi i hele kuben
+  sql <- sprintf("SELECT MIN(%s) AS minval FROM %s WHERE %s <> 0", val, table, val)
+  minval <- DBI::dbGetQuery(con, sql)$minval / 2
+
+  # Forrige verdi, der manglende verdier videreføres
+  window <- sprintf("PARTITION BY %s ORDER BY AAR
+     ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING",
+    partition
+  )
+
+  khtools::duckdb_ensure_columns(con, source, stats::setNames("DOUBLE", paste0("change_", outlierval)))
+
+  sql <- sprintf(
+    "WITH changes AS (
+       SELECT
+         rowid,
+         %s,
+         LAST_VALUE(%s IGNORE NULLS) OVER (%s) AS previous
+       FROM %s
+     )
+     UPDATE %s AS t
+     SET %s = 100 * (
+       c.%s / NULLIF(
+         CASE WHEN c.previous = 0 THEN %s
+              ELSE c.previous END, 0
+       ) - 1
+     )
+     FROM changes AS c
+     WHERE t.rowid = c.rowid",
+    val,
+    val, window,
+    table,
+    table,
+    changeval,
+    val,
+    if (is.na(minval)) "NULL" else as.character(minval)
+  )
+
+  invisible(DBI::dbExecute(con, sql))
+  invisible(NULL)
+}
+
+#' @title identify_new_outlier
+#' @description
+#' Identifiserer uteliggere i newcube_flag som ikke var uteliggere
+#' for samme observasjon i oldcube_flag.
 #'
-#' @return comparecube
-combine_cubes <- function(newcube_flag, oldcube_flag, colinfo){
-
-  d_new <- data.table::copy(newcube_flag)
-  d_old <- data.table::copy(oldcube_flag)[exprow == 0]
-
-  commonvals <- colinfo$commonvals
-  valuecolumns <- c("TELLER", "NEVNER", "sumTELLER", "sumNEVNER", "RATE.n")
-
-  for(col in valuecolumns){
-    if(col %in% names(d_old) && !(col %in% names(d_new)) && paste0(col, "_uprikk") %in% names(d_new)){
-      data.table::set(d_new, j = col, value = d_new[[paste0(col, "_uprikk")]])
-      d_new[SPVFLAGG != 0, (col) := NA_real_]
-      commonvals <- c(commonvals, col)
-    }
-  }
-
-  d_new <- d_new[, .SD, .SDcols = c(colinfo[["commondims"]], commonvals, "newrow", "GEOniv")]
-  data.table::setnames(d_new, commonvals, paste0(commonvals, "_new"))
-
-  # # Handle new (add total to d_old) and expired (aggregate d_old) dimensions
-  # if(length(colinfo$expdims) > 0) aggregate_cube_multi(d_old, colinfo$expdims)
-  # if(length(colinfo$newdims) > 0) {
-  #   for(dim in colinfo$newdims){
-  #     d_old[, (dim) := find_total(d_new, dim)]
-  #   }
-  # }
-
-  d_old <- d_old[, .SD, .SDcols = c(colinfo[["commondims"]], commonvals)]
-  data.table::setnames(d_old, commonvals, paste0(commonvals, "_old"))
-
-  compare <- collapse::join(d_new, d_old, on = colinfo[["commondims"]], how = "full", verbose = 0, overid = 2)
-
-  colorder <- c("GEOniv", "newrow", colinfo[["commondims"]])
-  for(val in commonvals){
-    colorder <- c(colorder, paste0(val, c("_new", "_old")))
-  }
-
-  data.table::setcolorder(compare, colorder)
-  add_diffcolumns(compare, commonvals)
-  return(compare)
-}
-
-add_totals_for_missing_dims <- function(dt, ref, dimlist){
-  if(is.null(dt) || is.null(ref) || length(dimlist) == 0) return(invisible(NULL))
-
-  for(dim in dimlist){
-    totalvalue <- find_total(ref, dim)
-    if(is.na(totalvalue)) stop(paste0("\nFor ny eller utgått dimensjon ", dim, " finnes det ikke en totalverdi i den andre kuben. Kan derfor ikke sette inn en totalverdi.\n",
-                                      "For å kunne matche må filene leses på nytt med comparecube = FALSE, og denne kolonnen legges til manuelt."))
-    dt[, (dim) := totalvalue]
-  }
-}
-
-#' @title add_diffcolumns
+#' Kobler på felles dimensjoner, inkludert AAR.
+#' Oppdaterer newcube_flag direkte i DuckDB.
+#'
+#' @inheritParams flag_outliers con dims
+#' @param newtable Navn på ny flagget kube
+#' @param oldtable Navn på gammel flagget kube
+#' @return Usynlig NULL
 #' @keywords internal
 #' @noRd
-#' @description
-#' adds columns with relative and absolute differences between new and old cube by reference,
-#' no need to overwrite object.
-#' @param comparecube combined new and old cube with _new and _old valuecolumns, created by [qualcontrol::combine_cubes]
-#' @param valuecolumns vector containing value columns to calculate diff columns
-#' @return comparecube with diff columns
-add_diffcolumns <- function(comparecube, valuecolumns){
+identify_new_outlier <- function(con, newtable = "newcube_flag", oldtable = "oldcube_flag", dims) {
 
-  for(val in valuecolumns){
-    new <- paste0(val, "_new")
-    old <- paste0(val, "_old")
-    diff <- paste0(val, "_diff")
-    reldiff <- paste0(val, "_reldiff")
-    data.table::set(comparecube, j = diff, value = comparecube[[new]] - comparecube[[old]])
-    data.table::set(comparecube, j = reldiff, value = comparecube[[new]] / comparecube[[old]])
+  # Kolonner i begge tabeller
+  newcols <- khtools::duckdb_get_columns(con, newtable)
+  oldcols <- khtools::duckdb_get_columns(con, oldtable)
 
-    # For rows with missing new or old values, set _diff and _reldiff to NA
-    idx_one_na <- which(is.na(comparecube[[new]]) + is.na(comparecube[[old]]) == 1L)
-    data.table::set(comparecube, i = idx_one_na, j = diff,    value = NA_real_)
-    data.table::set(comparecube, i = idx_one_na, j = reldiff, value = NA_real_)
-
-    # For rows with missing old AND new, set _diff = 0, and _reldiff = 1
-    idx_both_na <- which(is.na(comparecube[[new]]) & is.na(comparecube[[old]]))
-    data.table::set(comparecube, i = idx_both_na, j = diff,    value = 0)
-    data.table::set(comparecube, i = idx_both_na, j = reldiff, value = 1)
+  if(!"OUTLIER" %in% newcols || !"OUTLIER" %in% oldcols){
+    stop("OUTLIER må finnes i begge tabeller")
   }
 
-  for(val in c("SPVFLAGG", "RATE.n")){
-    if(val %in% valuecolumns){
-      delete <- paste0(val, "_reldiff")
-      comparecube[, (delete) := NULL]
+  if(!"AAR" %in% dims){
+    stop("AAR må finnes blant felles dimensjoner")
+  }
+
+  # Identifiser hvilke uteliggerkolonner som finnes i begge tabeller
+  outliercols <- intersect(
+    c("OUTLIER", "change_OUTLIER"),
+    intersect(newcols, oldcols)
+  )
+
+  # Opprett kolonner for tidligere og nye uteliggere
+  prevcols <- sub("OUTLIER$", "PREV_OUTLIER", outliercols)
+  newflagcols <- sub("OUTLIER$", "NEW_OUTLIER", outliercols)
+
+  khtools::duckdb_ensure_columns(con = con, table = newtable,
+                                 cols = stats::setNames(rep("INTEGER", length(c(prevcols, newflagcols))),
+                                                        c(prevcols, newflagcols)))
+
+  newtable_sql <- khtools::sql_quote_I(con, newtable)
+  oldtable_sql <- khtools::sql_quote_I(con, oldtable)
+
+  # NULL-sikker kobling på alle felles dimensjoner
+  join <- paste(sprintf(
+      "n.%s IS NOT DISTINCT FROM o.%s",
+      khtools::sql_quote_I(con, dims),
+      khtools::sql_quote_I(con, dims)
+    ), collapse = " AND ")
+
+  DBI::dbWithTransaction(con, {
+
+    for(i in seq_along(outliercols)){
+
+      outlier <- khtools::sql_quote_I(con, outliercols[i])
+      prev <- khtools::sql_quote_I(con, prevcols[i])
+      newflag <- khtools::sql_quote_I(con, newflagcols[i])
+
+      # Initialiser alle rader.
+      # Uten treff i gammel fil blir PREV_OUTLIER NULL.
+      sql <- sprintf(
+        "UPDATE %s
+         SET %s = NULL,
+             %s = CASE WHEN %s = 1 THEN 1 ELSE 0 END",
+        newtable_sql,
+        prev,
+        newflag,
+        outlier
+      )
+
+      invisible(DBI::dbExecute(con, sql))
+
+      # Hent uteliggerstatus fra gammel fil.
+      # Beregn om uteliggeren er ny.
+      sql <- sprintf(
+        "UPDATE %s AS n
+         SET %s = o.%s,
+             %s = CASE
+               WHEN n.%s = 1 AND COALESCE(o.%s, 0) = 0
+               THEN 1
+               ELSE 0
+             END
+         FROM %s AS o
+         WHERE %s",
+        newtable_sql,
+        prev, outlier,
+        newflag,
+        outlier, outlier,
+        oldtable_sql,
+        join
+      )
+
+      invisible(DBI::dbExecute(con, sql))
     }
+  })
+
+  invisible(NULL)
+}
+
+# LAGRE DUMPER ----
+
+#' @title save_cube_dumps
+#' @description
+#' Oppretter QC-mapper, arkiverer tidligere CSV-filer
+#' og eksporterer valgte DuckDB-tabeller.
+#'
+#' @inheritParams make_flagged_cubes con
+#' @param dumps Tabeller som skal eksporteres. NULL gir ingen eksport.
+#' @return Usynlig NULL.
+#' @keywords internal
+#' @noRd
+save_cube_dumps <- function(con, dumps = getOption("qualcontrol.dumps")){
+
+  if (is.null(dumps) || !length(dumps)) return(invisible(NULL))
+  cubename <- get_qc_meta(con, "general", "cubename")
+  if(length(cubename) != 1L || is.na(cubename) || !nzchar(cubename)) stop("Kubenavn mangler i qc_meta", call. = FALSE)
+
+  # Opprett mappestruktur
+  generate_qcfolders(cubename = cubename, year = getOption("qualcontrol.profileyear"))
+  path <- get_dump_folder(cubename)
+
+  # Eksporter ønskede tabeller
+  for (dump in dumps) save_dump(con = con, dump = dump, path = path)
+  invisible(NULL)
+}
+
+#' @title save_dump
+#' @description
+#' Eksporterer en flagget kube eller comparecube fra DuckDB til CSV.
+#' Filnavn hentes fra qc_meta.
+#'
+#' @inheritParams make_flagged_cubes con
+#' @param dump Tabell som skal eksporteres.
+#' @param path Mappe for CSV-eksport.
+#' @return Usynlig NULL.
+#' @keywords internal
+#' @noRd
+save_dump <- function(con, dump, path) {
+  if(!dump %in% c("newcube_flag", "oldcube_flag", "comparecube")) {
+    stop(sprintf("Ukjent dump: %s", dump), call. = FALSE)
   }
 
-  diffcolumns <- grep("_diff$", names(comparecube), value = T)
-  comparecube[, let(any_diffs = 0L)]
-  comparecube[rowSums(abs(comparecube[, .SD, .SDcols = diffcolumns]) > 0.1, na.rm = T) > 0, let(any_diffs = 1L)]
+  if (!khtools::duckdb_table_exists(con, dump)){
+    message("Dump: ", dump, " finnes ikke. Ingen fil lagret.")
+    return(invisible(NULL))
+  }
+
+  newfile <- get_qc_meta(con, "newcube", "filename")
+  if(length(newfile) != 1L || is.na(newfile) || !nzchar(newfile)) {
+    stop("Filnavn for newcube mangler i qc_meta", call. = FALSE)
+  }
+  newfile <- tools::file_path_sans_ext(basename(newfile))
+
+  if(dump != "newcube_flag"){
+    oldfile <- get_qc_meta(con, "oldcube", "filename")
+    if (length(oldfile) != 1L || is.na(oldfile) || !nzchar(oldfile)) {
+      stop("Filnavn for oldcube mangler i qc_meta", call. = FALSE)
+    }
+    oldfile <- tools::file_path_sans_ext(basename(oldfile))
+  }
+
+  filename <- switch(dump,
+                     newcube_flag = sprintf("newflag_%s.csv", newfile),
+                     oldcube_flag = sprintf("oldflag_%s.csv", oldfile),
+                     comparecube = sprintf("compare_%s_vs_%s.csv", newfile, oldfile))
+  filepath <- file.path(path, filename)
+
+  # Arkiver bare eksisterende fil med samme navn
+  if (file.exists(filepath)) {
+    archive_old_files(path, paste0("^", basename(filepath), "$"))
+  }
+
+  sql <- qc_round_sql(con = con, source = dump)
+
+  if(dump == "comparecube") {
+    sql <- sprintf("SELECT * FROM (%s) WHERE GEOniv IS DISTINCT FROM 'V'", sql)
+  }
+
+  khtools::duckdb_save_file(con = con,
+                            source = sql,
+                            filepath = filepath)
+
+  message("FILEDUMP saved: ", filename)
+  invisible(NULL)
 }
 
 #' @title get_dump_folder
@@ -377,79 +672,7 @@ add_diffcolumns <- function(comparecube, valuecolumns){
 #' @description
 #' Helper function to save file dumps created by [qualcontrol::make_comparecube()]. Generate file path.
 get_dump_folder <- function(cubename){
-  file.path(getOption("qualcontrol.root"),
-            getOption("qualcontrol.output"),
-            getOption("qualcontrol.year"),
-            cubename,
-            "FILDUMPER")
-}
-
-#' @title save_dump
-#' @keywords internal
-#' @noRd
-#' @description
-#' Helper function to save file dumps created by [qualcontrol::make_comparecube()]
-save_dump <- function(dump,
-                      newcube_flag,
-                      oldcube_flag,
-                      comparecube,
-                      path){
-
-  file <- switch(dump,
-                 "newcube_flag" = qc_round(newcube_flag),
-                 "oldcube_flag" = qc_round(oldcube_flag),
-                 "comparecube" = qc_round(comparecube))
-
-  if(is.null(file)){
-    cat("Dump: ", dump, " requested, but does not exist. No file saved.")
-    return(invisible(NULL))
-  }
-
-  filename <- switch(dump,
-                     "newcube_flag" = paste0("newflag_", get_cubename(newcube_flag), "_", get_cubedatetag(newcube_flag), ".csv"),
-                     "oldcube_flag" = paste0("oldflag_", get_cubename(oldcube_flag), "_", get_cubedatetag(oldcube_flag), ".csv"),
-                     "comparecube" = set_filename_comparecube(newcube_flag, oldcube_flag))
-
-  savepath <- file.path(path, filename)
-  data.table::fwrite(file, savepath, sep = ";")
-  cat(paste0("\nFILEDUMP saved ", filename, "\n"))
-}
-
-#' @title set_filename_comparecube
-#' @keywords internal
-#' @noRd
-#' @description
-#' Helper function to save file dumps created by [qualcontrol::make_comparecube()]
-set_filename_comparecube <- function(newcube_flag, oldcube_flag){
-
-newname <- get_cubename(newcube_flag)
-newdatetag <- get_cubedatetag(newcube_flag)
-oldname <- get_cubename(oldcube_flag)
-olddatetag <- get_cubedatetag(oldcube_flag)
-
-fullname <- ifelse(newname == oldname,
-                   paste0(newname, "_", newdatetag, "_vs_", olddatetag),
-                   paste0(newname, "_", newdatetag, "_vs_", oldname, "_", olddatetag))
-
-filename <- paste0("compare_", fullname, ".csv")
-return(filename)
-}
-
-#' @title qc_round
-#' @keywords internal
-#' @noRd
-qc_round <- function(dt){
-  if(is.null(dt)) return(invisible(NULL))
-
-  dt <- data.table::copy(dt)
-  values <- names(dt)[names(dt) %notin% getOption("qualcontrol.alldimensions")]
-  round0 <- values[grepl("SPVFLAGG.*|RATE\\.n.*", values)]
-  round1 <- values[grepl("TELLER|NEVNER", values) & !grepl("_reldiff", values)]
-  round2 <- values[grepl("RATE|SMR|MEIS|MIN$|MAX$|LOW$|HIGH$|.*wq\\d{2}$", values, perl = T) | grepl("_reldiff", values)]
-
-  for(val in round0) data.table::set(dt, j = val, value = round(dt[[val]], 0))
-  for(val in round1) data.table::set(dt, j = val, value = round(dt[[val]], 1))
-  for(val in round2) data.table::set(dt, j = val, value = round(dt[[val]], 2))
-
-  return(dt)
+  file.path(getOption("kh.paths")$qc$output,
+            getOption("qualcontrol.profileyear"),
+            cubename, "FILDUMPER")
 }

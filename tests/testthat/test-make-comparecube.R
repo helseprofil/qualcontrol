@@ -5,7 +5,7 @@ suppressWarnings(invisible(capture.output(readfiles(cube.new = "TRANGBODDHET_202
 
 test_that("make_comparecube works", {
 
-  orgyear <- getOption("qualcontrol.year")
+  orgyear <- getOption("qualcontrol.profileyear")
   options(qualcontrol.year = "TEST")
   expect_no_error(make_comparecube(newcube, oldcube, outliers = F, dumps = NULL))
   expect_no_error(make_comparecube(newcube, oldcube, outliers = T, dumps = NULL))
@@ -27,15 +27,14 @@ test_that("select_outlier_pri works", {
   colinfo3 <- identify_coltypes(d1, d3)
   colinfo4 <- identify_coltypes(d1, d4)
 
-  expect_no_error(outlier1 <- select_outlier_pri(d1, NULL, colinfo1))
+  expect_no_error(outlier1 <- select_outliercol(colinfo1))
   expect_equal(outlier1, "MEIS")
-  expect_no_error(outlier2 <- select_outlier_pri(d1, d2, colinfo2))
+  expect_no_error(outlier2 <- select_outliercol(colinfo2))
   expect_equal(outlier2, "RATE")
-  expect_no_error(outlier3 <- select_outlier_pri(d1, d3, colinfo3))
+  expect_no_error(outlier3 <- select_outliercol(colinfo3))
   expect_equal(outlier3, "SMR")
-  expect_no_error(outlier4 <- select_outlier_pri(d1, d4, colinfo4))
+  expect_no_error(outlier4 <- select_outliercol(colinfo4))
   expect_true(is.na(outlier4))
-  expect_error(select_outlier_pri(NULL), regexp = "'cube.new' must be provided")
 })
 
 test_that("flag_rows works", {

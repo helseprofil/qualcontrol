@@ -16,10 +16,10 @@ check_friskvik <- function(profile = c("FHP", "OVP"),
                            test = FALSE){
   if(!profile %in% c("FHP", "OVP") | length(profile) != 1) stop("profile must be either 'FHP' or 'OVP'")
   if(!geolevel %in% c("B", "K", "F") | length(geolevel) != 1) stop("geolevel must be either 'B', 'K', or 'F'")
-  if(is.null(profileyear)) profileyear <- getOption("qualcontrol.year")
+  if(is.null(profileyear)) profileyear <- getOption("qualcontrol.profileyear")
 
-  con <- ConnectKHelsa()
-  on.exit(RODBC::odbcClose(con), add = TRUE)
+  khcon <- khtools::connect_access(getOption("kh.paths")$database$khelsa)
+  on.exit(DBI::dbDisconnect(khcon), add = TRUE)
   paths <- friskvik_create_path(profile = profile, geolevel = geolevel, profileyear = profileyear, test = test)
   friskvikfiles <- list.files(paths$godkjent, pattern = ".csv")
   outcols <- c("Friskvik", "Kube", "ALT_OK", "FIL_I_STATBANK", "SIDE 1", "SIDE 4", "FRISKVIK_ETAB", "KUBE_KJONN", "KUBE_ALDER", "KUBE_UTDANN", "KUBE_INNVKAT", "KUBE_LANDBAK",
@@ -41,17 +41,17 @@ check_friskvik <- function(profile = c("FHP", "OVP"),
       indikatornavn <- sub("(.*)(_\\d{4}-\\d{2}-\\d{2}-\\d{2}-\\d{2}.*)", "\\1", file)
       newline[["Kube"]] <- attributes(KUBE)$Filename
       newline[["FIL_I_STATBANK"]] <- friskvik_in_publication(KUBE, profileyear)
-      newline[["SIDE 1"]] <- friskvik_read_access(con, "Side1", "FRISKVIK", indikatornavn, profile, geolevel, profileyear)
-      newline[["SIDE 4"]] <- friskvik_read_access(con, "Side4", "FRISKVIK", indikatornavn, profile, geolevel, profileyear)
+      newline[["SIDE 1"]] <- friskvik_read_access(khcon, "Side1", "FRISKVIK", indikatornavn, profile, geolevel, profileyear)
+      newline[["SIDE 4"]] <- friskvik_read_access(khcon, "Side4", "FRISKVIK", indikatornavn, profile, geolevel, profileyear)
       newline[["FRISKVIK_ETAB"]] <- friskvik_unique_level(FRISKVIK, "ETAB")
       newline[["FRISKVIK_AAR"]] <- friskvik_unique_level(FRISKVIK, "AAR")
-      Periode_bm <- friskvik_read_access(con, "Periode_bm", "FRISKVIK", indikatornavn, profile, geolevel, profileyear)
-      Periode_nn <- friskvik_read_access(con, "Periode_nn", "FRISKVIK", indikatornavn, profile, geolevel, profileyear)
+      Periode_bm <- friskvik_read_access(khcon, "Periode_bm", "FRISKVIK", indikatornavn, profile, geolevel, profileyear)
+      Periode_nn <- friskvik_read_access(khcon, "Periode_nn", "FRISKVIK", indikatornavn, profile, geolevel, profileyear)
       newline[["Periode_bm"]] <- ifelse(length(Periode_bm) == 0 || is.na(Periode_bm), "!! empty", Periode_bm)
       newline[["Periode_nn"]] <- ifelse(length(Periode_nn) == 0 || is.na(Periode_nn), "!! empty", Periode_nn)
       isungdata <- grepl("UNGDATA", newline[["Kube"]])
       if(isungdata) newline[["Periode_bm"]] <- newline[["Periode_nn"]] <- "-"
-      ENHET <- friskvik_read_access(con, "Enhet", "FRISKVIK", indikatornavn, profile, geolevel, profileyear)
+      ENHET <- friskvik_read_access(khcon, "Enhet", "FRISKVIK", indikatornavn, profile, geolevel, profileyear)
       newline[["Enhet"]] <- ifelse(length(ENHET) == 0 || is.na(ENHET), "!!MISSING", ENHET)
 
       if(nrow(KUBE) > 0){
@@ -171,7 +171,7 @@ read_friskvik <- function(path){
 }
 
 fix_case_insensitive_match <- function(file){
-  friskvikcols <- getOption("qualcontrol.friskvikcols")
+  friskvikcols <- c(getOption("kh.friskviktabs"), getOption("kh.friskvikvals"))
   wrongnames <- names(file)[!names(file) %in% friskvikcols]
   if(length(wrongnames) == 0) return(invisible(NULL))
   ci_idx <- match(toupper(wrongnames), toupper(friskvikcols))
@@ -209,19 +209,14 @@ read_friskvik_spec <- function(path){
 }
 
 get_cube_path <- function(datetag, correctcube){
-  base <- file.path(getOption("qualcontrol.root"), getOption("qualcontrol.cubefiles"))
-  kubepath <- file.path(base, "DATERT/parquet")
+  kubepath <- getOption("kh.paths")$kube$statbank$dat$parquet
   path <- c(list.files(kubepath, pattern = datetag, full.names = T))
-  if(length(path) == 0){
-    kubepath <- file.path(base, "DATERT/csv")
-    path <- c(list.files(kubepath, pattern = datetag, full.names = T))
-  }
   if(length(path) > 1) path <- grep(correctcube, path, value = TRUE)
   return(path)
 }
 
 get_specfile_path <- function(datetag, correctcube){
-  specpath <- file.path(getOption("qualcontrol.root"), getOption("qualcontrol.cubefiles"), "SPECS")
+  specpath <- getOption("kh.paths")$kube$statbank$specs
   path <- c(list.files(specpath, pattern = datetag, full.names = T))
   if(length(path) > 1) path <- grep(correctcube, path, value = TRUE)
   return(path)
@@ -349,12 +344,12 @@ friskvik_create_path <- function(profile, geolevel, profileyear, test = FALSE){
                       "K" = "KOMM")
   PROFILE <- ifelse(profile == "FHP", "FRISKVIK", profile)
 
-  friskvikpath <- file.path(getOption("qualcontrol.root"), getOption("qualcontrol.files"),
+  friskvikpath <- file.path(getOption("kh.paths")$kube$root,
                             paste(PROFILE, GEOLEVEL, sep = "_"), profileyear, "GODKJENT")
 
   godkjentdate <- max(list.dirs(friskvikpath, full.names = F, recursive = F))
 
-  savedir <- file.path(getOption("qualcontrol.root"),getOption("qualcontrol.output"),"FRISKVIKSJEKK")
+  savedir <- file.path(getOption("kh.paths")$qc$output$friskvik)
   savedir <- ifelse(test, file.path(savedir, "testmappe"), file.path(savedir, profileyear))
   if(!dir.exists(savedir)) dir.create(savedir, recursive = T)
   savename <- paste0(file.path(savedir, paste(PROFILE, GEOLEVEL, godkjentdate, sep = "_")), ".csv")
@@ -371,8 +366,7 @@ friskvik_create_path <- function(profile, geolevel, profileyear, test = FALSE){
 #' @param KUBE kube
 #' @param profile profile
 friskvik_in_publication <- function(file, year){
-  pub_folder <- paste0("STATBANK/STATBANK_", year)
-  pub_folder <- file.path(getOption("qualcontrol.root"),getOption("qualcontrol.files"), pub_folder)
+  pub_folder <- file.path(getOption("kh.paths")$kube$statbank$root, sprintf("STATBANK_%s", year))
   pub_files <- sub(pattern = "\\.csv$|\\.parquet$", "", list.files(pub_folder, pattern = "\\.csv$|\\.parquet$"))
   cubename <- sub(pattern = "\\.csv$|\\.parquet$", "", attributes(.GlobalEnv[["datasets"]][["KUBE"]])$Filename)
   cubename %in% pub_files
@@ -390,14 +384,14 @@ friskvik_unique_level <- function(data, dim = NULL){
 #' @keywords internal
 #' @noRd
 #' @description Helper function to read single element from KHELSA database
-#' @param con connection object created by .ConnectKHelsa
+#' @param khcon connection object created by khtools::connect_access
 #' @param targetcol specify target column in the selected table
 #' @param table specify table name
 #' @param name refer to `INDIKATOR`/`KUBE_NAVN` columns
 #' @param profile only for FRISKVIK, refer to `PROFILTYPE`` ("FHP", "OVP")
 #' @param geolevel only for FRISKVIK, refer to `MODUS` ("B", "K", "F")
 #' @param profileyear only for FRISKVIK, refer to `AARGANG`
-friskvik_read_access <- function(con,
+friskvik_read_access <- function(khcon,
                                  targetcol,
                                  table,
                                  name,
@@ -406,19 +400,17 @@ friskvik_read_access <- function(con,
                                  profileyear = NULL){
 
   if(table == "FRISKVIK"){
-    RODBC::sqlQuery(con,
-                    paste0("SELECT ", targetcol,
-                           " FROM FRISKVIK ",
-                           " WHERE PROFILTYPE='", profile, "'",
-                           " AND AARGANG=", profileyear,
-                           " AND MODUS='", geolevel, "'",
-                           " AND INDIKATOR='", name, "'"),
-                    as.is = T)[[1]]
+    DBI::dbGetQuery(khcon, sprintf(
+    "SELECT %s FROM FRISKVIK
+    WHERE PROFILTYPE='%s'
+    AND AARGANG=%s
+    AND MODUS='%s'
+    AND INDIKATOR='%s'",
+    targetcol, profile, profileyear, geolevel, name))[[1]]
   } else if (table == "KUBER"){
-    RODBC::sqlQuery(con,
-                    paste0("SELECT ", targetcol,
-                           " FROM KUBER ",
-                           " WHERE KUBE_NAVN='", name, "'"),
-                    as.is = T)[[1]]
+    DBI::dbGetQuery(khcon, sprintf(
+      "SELECT %s FROM KUBER WHERE KUBE_NAVN='%s'",
+      targetcol, name)
+    )[[1]]
   }
 }

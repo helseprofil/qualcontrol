@@ -22,7 +22,7 @@ check_barometer <- function(type = c("FHP", "OVP"),
   geo <- match.arg(geo)
   if(is.null(year)) stop("Year must be provided")
 
-  base <- file.path(getOption("qualcontrol.root"),
+  base <- file.path(getOption("kh.paths")$root,
                     "PRODUKTER/SSRS_filer")
 
   path <- file.path(base, type, year, geo, "FigurOgTabell")

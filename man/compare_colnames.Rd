@@ -2,16 +2,11 @@
 % Please edit documentation in R/check-columns.R
 \name{compare_colnames}
 \alias{compare_colnames}
-\title{CompareCols}
+\title{compare_colnames}
 \usage{
-compare_colnames(cube.new = newcube, cube.old = oldcube)
-}
-\arguments{
-\item{data1}{New cube}
-
-\item{data2}{Old cube or NULL}
+compare_colnames()
 }
 \description{
-Compare the columns across two cubes files
-Report whether any new (not in old), or expired (not in new) columns are present.
+Compares column names between new and old cubes in DuckDB.
+Reports new, expired and uncensored columns.
 }

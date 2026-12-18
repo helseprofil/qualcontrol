@@ -10,9 +10,11 @@
 #' @export
 check_befvekst <- function(statusfolder = NULL){
   if(is.null(statusfolder)) stop("name of statusfolder (in ACCESS) must be provided, e.g. 'KUBESTATUS_2026'")
-  con <- ConnectKHelsa()
-  on.exit(RODBC::odbcCloseAll())
-  files <- data.table::setDT(RODBC::sqlQuery(con, paste0("SELECT KUBE_NAVN, DATOTAG_KUBE FROM ", statusfolder, " WHERE KUBE_NAVN IN ('BEFOLK_GK', 'BEFVEKST')")))
+  khcon <- khtools::connect_access(getOption("kh.paths")$database$khelsa)
+  on.exit(DBI::dbDisconnect(khcon), add = TRUE)
+  files <- data.table::setDT(DBI::dbGetQuery(khcon, sprintf("SELECT KUBE_NAVN, DATOTAG_KUBE FROM %s
+                                                            WHERE KUBE_NAVN IN ('BEFOLK_GK', 'BEFVEKST')",
+                                                            statusfolder)))
   filenames <- files[KUBE_NAVN %in% c("BEFVEKST", "BEFOLK_GK"), filenames := paste0(KUBE_NAVN, "_", DATOTAG_KUBE)][, filenames]
   if(length(filenames) != 2) stop("Antall filer funnet i ", statusfolder, "er ikke lik 2. Trenger både BEFVEKST og BEFOLK_GK for å fortsette")
   cat(paste0("\nFiles identified from table: ", statusfolder, "\n", paste0("- ", filenames, collapse = "\n")))

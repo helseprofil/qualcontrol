@@ -15,7 +15,7 @@ plot_timeseries_bydel <- function(dt = newcube_flag, save = TRUE){
 
   d <- data.table::copy(dt)[(GEO %in% c(301, 1103, 4601, 5001) | GEOniv == "B")]
   colinfo <- identify_coltypes(d)
-  plotvalue <- select_outlier_pri(d, colinfo = colinfo)
+  plotvalue <- select_outliercol(colinfo = colinfo)
   cubename <- get_cubename(d)
   cubefile <- get_cubefilename(d)
   savepath <- get_plotsavefolder(cubename, "TimeSeries_bydel")

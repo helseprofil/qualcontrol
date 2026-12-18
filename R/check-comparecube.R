@@ -4,7 +4,7 @@
 #' the number of identical/different rows, new/expired censored observations,
 #' and mean/min/max diff / reldiff.
 #'
-#' Uses [qualcontrol::qc_round()] on the data to eliminate very marginal differences.
+#' Uses [qualcontrol::qc_round_dt()] on the data to eliminate very marginal differences.
 #' @param dt comparecube
 #'
 #' @return a DT output table
@@ -19,7 +19,7 @@ comparecube_summary <- function(dt = comparecube, save = TRUE){
   savepath <- get_table_savefolder(get_cubename(dt))
 
   if(is.null(dt)) return(invisible(NULL))
-  dt <- data.table::copy(dt[newrow == 0]) |> qc_round() |> translate_geoniv()
+  dt <- data.table::copy(dt[newrow == 0]) |> qc_round_dt() |> translate_geoniv()
   diffvals <- gsub("_diff", "", grep("_diff$", names(dt), value = T))
   tabvals <- c("Identical", "Different", "New_prikk", "Expired_prikk",
                "Mean_diff", "Min_diff", "Max_diff",
@@ -82,7 +82,7 @@ diffvals_summary <- function(dt = comparecube,
     }
     data.table::setDT(out)
     if(save) save_table_output(table = out, savepath = savepath, cubefile = cubefile, suffix = suffix)
-    return(tab_output(qc_round(out), dom = "t", filter = "none"))
+    return(tab_output(qc_round_dt(out), dom = "t", filter = "none"))
   }
 
   out <- data.table::data.table(AAR = unique(d$AAR))
@@ -97,7 +97,7 @@ diffvals_summary <- function(dt = comparecube,
     out <- collapse::join(out, dd, how = "left", on = "AAR", verbose = 0, overid = 2)
   }
   if(save) save_table_output(table = out, savepath = savepath, cubefile = cubefile, suffix = suffix)
-  return(tab_output(qc_round(out), dom = "tp", filter = "none"))
+  return(tab_output(qc_round_dt(out), dom = "tp", filter = "none"))
 }
 
 #' @title plot_diff_timeseries
@@ -164,7 +164,7 @@ diffvals_which_levels <- function(dt = comparecube, dim = "GEO", val = "sumTELLE
 
   diffval <- paste0(val, "_diff")
   cat("Unike verdier for ", dim, " som har differ for ", val, ":\n")
-  qc_round(dt)[any_diffs == 1 & x != 0, unique(y), env = list(x = diffval, y = dim)]
+  qc_round_dt(dt)[any_diffs == 1 & x != 0, unique(y), env = list(x = diffval, y = dim)]
 }
 
 ## ---- HELPER FUNCTIONS ----

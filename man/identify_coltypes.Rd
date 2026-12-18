@@ -2,18 +2,38 @@
 % Please edit documentation in R/utils.R
 \name{identify_coltypes}
 \alias{identify_coltypes}
-\title{identify_coltypes}
+\title{Identify column types in QC cubes}
 \usage{
-identify_coltypes(cube.new = NULL, cube.old = NULL)
+identify_coltypes(cube.new, cube.old = NULL)
 }
 \arguments{
-\item{cube.new}{new file}
+\item{cube.new}{A data.frame, data.table or character vector of
+column names representing the new cube.}
 
-\item{cube.old}{old file, or NULL}
+\item{cube.old}{Optional data.frame, data.table or character vector
+of column names representing the previous cube. Defaults to NULL.}
 }
 \value{
-a list containing information on dimension and value columns
+A named list containing:
+\describe{
+\item{dims.new}{Dimension columns in the new cube.}
+\item{vals.new}{Value columns in the new cube.}
+\item{censor.new}{Censoring columns in the new cube.}
+\item{dims.old}{Dimension columns in the previous cube.}
+\item{vals.old}{Value columns in the previous cube.}
+\item{censor.old}{Censoring columns in the previous cube.}
+\item{commondims}{Dimensions present in both cubes.}
+\item{commonvals}{Values present in both cubes.}
+\item{commoncols}{Common dimension and value columns.}
+\item{newdims}{Dimensions present only in the new cube.}
+\item{expdims}{Dimensions present only in the previous
 }
 \description{
-Uses getOption("qualcontrol.alldimensions") to identify dimension and value columns
+Classifies columns in one or two cubes as dimensions, values or
+censoring information. Columns used internally by qualcontrol are
+excluded from the classification.
+
+Dimension and censoring columns are identified using the shared
+configuration options, while internal QC columns are identified
+using the package-specific list \code{.qc_misc_cols}.
 }

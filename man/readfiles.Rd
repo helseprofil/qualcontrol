@@ -2,7 +2,7 @@
 % Please edit documentation in R/read-files.R
 \name{readfiles}
 \alias{readfiles}
-\title{readcubes}
+\title{readfiles}
 \usage{
 readfiles(
   cube.new = NULL,
@@ -12,27 +12,27 @@ readfiles(
   comparecube = TRUE,
   outliers = TRUE,
   dumps = getOption("qualcontrol.dumps"),
-  useduck = TRUE
+  geoyear = getOption("qualcontrol.geoyear")
 )
 }
 \arguments{
-\item{cube.new}{Full name of new cube file, including date-tag}
+\item{cube.new}{Filnavn med datotag for ny kube.}
 
-\item{recode.new}{TRUE/FALSE, recode GEO-codes in new cube?}
+\item{recode.new}{Skal geografiske koder i ny kube omkodes?}
 
-\item{cube.old}{Full name of new cube file, including date-tag}
+\item{cube.old}{Filnavn med datotag for gammel kube, eller NULL.}
 
-\item{recode.old}{TRUE/FALSE, recode GEO-codes in old cube?}
+\item{recode.old}{Skal geografiske koder i gammel kube omkodes?}
 
-\item{comparecube}{TRUE/FALSE, should comparecube be generated (default = TRUE)}
+\item{comparecube}{Beholdes midlertidig for bakoverkompatibilitet.}
 
-\item{outliers}{Should outliers be detected and flagged?}
+\item{outliers}{Beholdes midlertidig for bakoverkompatibilitet.}
 
-\item{dumps}{save csv-files? Available options are \code{comparecube}, \code{newcube_flag}, and \code{oldcube_flag}}
-}
-\value{
-New and old file with attributes
+\item{dumps}{Beholdes midlertidig for bakoverkompatibilitet.}
+
+\item{geoyear}{Referanseår for geografisk omkoding.}
 }
 \description{
-Reads cube files for quality control routines
+Oppretter en lokal DuckDB-arbeidsdatabase og leser nye og gamle
+kubefiler direkte fra Parquet.
 }

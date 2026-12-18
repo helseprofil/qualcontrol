@@ -111,7 +111,7 @@ convert_coltype <- function(data,
 #' @description
 #' Initiates an empty data.table with the standard dimension and value columns, mainly for testing purposes.
 create_empty_standard_dt <- function(){
-  vals <- c(getOption("qualcontrol.standarddimensions"), getOption("qualcontrol.standardvalues"))
+  vals <- c(getOption("kh.dim.standard"), getOption("kh.val.standard"))
   x <- as.list(setNames(rep(NA_character_, length(vals)), vals))
   data.table::setDT(x)
   return(x)
@@ -192,10 +192,8 @@ filter_cube <- function(cube.new, cube.old, dimtable, filter = c("new", "old")){
 generate_qcfolders <- function(cubename,
                                year = NULL){
 
-  if(is.null(year)) year <- getOption("qualcontrol.year")
-  path <- file.path(getOption("qualcontrol.root"),
-                    getOption("qualcontrol.output"),
-                    year)
+  if(is.null(year)) year <- getOption("qualcontrol.profileyear")
+  path <- file.path(getOption("kh.paths")$qc$output, year)
 
   if(!dir.exists(path)) dir.create(path)
 
@@ -308,9 +306,8 @@ get_cubefilename <- function(cube){
 #' @keywords internal
 #' @noRd
 get_table_savefolder <- function(cubename){
-  path <- file.path(getOption("qualcontrol.root"),
-                    getOption("qualcontrol.output"),
-                    getOption("qualcontrol.year"),
+  path <- file.path(getOption("kh.paths")$qc$output,
+                    getOption("qualcontrol.profileyear"),
                     cubename,
                     "TABELLER")
   if(!dir.exists(path)){
@@ -320,43 +317,77 @@ get_table_savefolder <- function(cubename){
   return(path)
 }
 
-#' @title identify_coltypes
+#' @title Identify column types in QC cubes
+#'
 #' @description
-#' Uses getOption("qualcontrol.alldimensions") to identify dimension and value columns
+#' Classifies columns in one or two cubes as dimensions, values or
+#' censoring information. Columns used internally by qualcontrol are
+#' excluded from the classification.
 #'
-#' @param cube.new new file
-#' @param cube.old old file, or NULL
+#' Dimension and censoring columns are identified using the shared
+#' configuration options, while internal QC columns are identified
+#' using the package-specific list `.qc_misc_cols`.
 #'
-#' @return
-#' a list containing information on dimension and value columns
-#' @export
-identify_coltypes <- function(cube.new = NULL,
-                              cube.old = NULL){
+#' @param cube.new A data.frame, data.table or character vector of
+#'   column names representing the new cube.
+#' @param cube.old Optional data.frame, data.table or character vector
+#'   of column names representing the previous cube. Defaults to NULL.
+#'
+#' @return A named list containing:
+#' \describe{
+#'   \item{dims.new}{Dimension columns in the new cube.}
+#'   \item{vals.new}{Value columns in the new cube.}
+#'   \item{censor.new}{Censoring columns in the new cube.}
+#'   \item{dims.old}{Dimension columns in the previous cube.}
+#'   \item{vals.old}{Value columns in the previous cube.}
+#'   \item{censor.old}{Censoring columns in the previous cube.}
+#'   \item{commondims}{Dimensions present in both cubes.}
+#'   \item{commonvals}{Values present in both cubes.}
+#'   \item{commoncols}{Common dimension and value columns.}
+#'   \item{newdims}{Dimensions present only in the new cube.}
+#'   \item{expdims}{Dimensions present only in the previous
+identify_coltypes <- function(cube.new, cube.old = NULL) {
 
-  if(is.null(cube.new)) stop("cube.new must be provided")
+  cols.new <- if (is.character(cube.new)) cube.new else names(cube.new)
+  cols.old <- if (is.character(cube.old)) cube.old else names(cube.old)
 
-  misc_cols <- getOption("qualcontrol.misccols")
-  censorparams <- getOption("qualcontrol.prikkeinfo")
-  out <- list()
+  alldims <- c(getOption("kh.dim.standard"),
+               getOption("kh.dim.interval"),
+               getOption("kh.dim.tab"))
 
-  allcolsnew <- names(cube.new)
-  out[["dims.new"]] <- intersect(allcolsnew, getOption("qualcontrol.alldimensions"))
-  out[["vals.new"]] <- setdiff(allcolsnew, c(out$dims.new, misc_cols, censorparams))
-  out[["censor.new"]] <- intersect(allcolsnew, censorparams)
+  censorparams <- getOption("kh.prikkeinfo")
+
+  classify <- function(cols) {
+    dims <- intersect(cols, alldims)
+    censor <- intersect(cols, censorparams)
+    misc <- intersect(cols, .qc_misc_cols)
+    misc <- union(misc, grep("^change_(MEIS|RATE|SMR|MALTALL)$|^naboprikketIomg[0-9]+$",
+                             cols, value = TRUE, ignore.case = TRUE))
+    vals <- setdiff(cols, c(dims, censor, misc))
+    list(dims = dims,
+         vals = vals,
+         censor = censor)
+  }
+
+  new <- classify(cols.new)
+  out <- list(dims.new = new$dims,
+              vals.new = new$vals,
+              censor.new = new$censor)
 
   if(!is.null(cube.old)){
-    allcolsold <- names(cube.old)
-    out[["dims.old"]] <- intersect(allcolsold, getOption("qualcontrol.alldimensions"))
-    out[["vals.old"]] <- setdiff(allcolsold, c(out$dims.old, misc_cols, censorparams))
-    out[["censor.old"]] <- intersect(allcolsold, censorparams)
-    out[["commondims"]] <- intersect(out$dims.new, out$dims.old)
-    out[["commonvals"]] <- intersect(out$vals.new, out$vals.old)
-    out[["commoncols"]] <- c(out$commondims, out$commonvals)
-    out[["newdims"]] <- setdiff(out$dims.new, out$dims.old)
-    out[["expdims"]] <- setdiff(out$dims.old, out$dims.new)
-    out[["newvals"]] <- setdiff(out$vals.new, out$vals.old)
-    out[["expvals"]] <- setdiff(out$vals.old, out$vals.new)
+    old <- classify(cols.old)
+    out$dims.old <- old$dims
+    out$vals.old <- old$vals
+    out$censor.old <- old$censor
+    out$commondims <- intersect(new$dims, old$dims)
+    out$commonvals <- intersect(new$vals, old$vals)
+    out$commoncols <- c(out$commondims, out$commonvals)
+    out$newdims <- setdiff(new$dims, old$dims)
+    out$expdims <- setdiff(old$dims, new$dims)
+    out$newvals <- setdiff(new$vals, old$vals)
+    out$expvals <- setdiff(old$vals, new$vals)
   }
+
   return(out)
 }
 
@@ -388,6 +419,28 @@ select_nevner_pri <- function(valuecolumns){
                               "NEVNER" %in% valuecolumns, "NEVNER",
                               default = NA_character_)
   return(nevner)
+}
+
+#' @keywords internal
+#' @description
+#' Selects first available from MEIS > RATE > SMR > MALTALL
+#' @noRd
+#' @export
+select_outliercol <- function(colinfo){
+
+  valuecols <- if(!is.null(colinfo$commonvals)){
+    colinfo$commonvals
+  } else {
+    colinfo$vals.new
+  }
+
+  data.table::fcase(
+    "MEIS" %in% valuecols, "MEIS",
+    "RATE" %in% valuecols, "RATE",
+    "SMR" %in% valuecols, "SMR",
+    "MALTALL" %in% valuecols, "MALTALL",
+    default = NA_character_
+  )
 }
 
 #' @title split_kommuneniv
@@ -451,3 +504,61 @@ save_table_output <- function(table, savepath, cubefile, suffix){
   filename <- paste0(cubefile, "_", suffix)
   data.table::fwrite(table, file.path(savepath, filename), sep = ";")
 }
+
+#' @title qc_round
+#' @keywords internal
+#' @noRd
+qc_round_dt <- function(dt){
+  if(is.null(dt)) return(invisible(NULL))
+  dt <- data.table::copy(dt)
+  values <- identify_coltypes(names(dt))$vals.new
+  round <- intersect(names(dt), c(values, ))
+  round0 <- values[grepl("SPVFLAGG.*|RATE\\.n.*", values)]
+  round1 <- values[grepl("TELLER|NEVNER", values) & !grepl("_reldiff", values)]
+  round2 <- values[grepl("RATE|SMR|MEIS|MIN$|MAX$|LOW$|HIGH$|.*wq\\d{2}$", values, perl = T) | grepl("_reldiff", values)]
+
+  for(val in round0) data.table::set(dt, j = val, value = round(dt[[val]], 0))
+  for(val in round1) data.table::set(dt, j = val, value = round(dt[[val]], 1))
+  for(val in round2) data.table::set(dt, j = val, value = round(dt[[val]], 2))
+
+  return(dt)
+}
+
+#' @title qc_round_sql
+#' @description
+#' Genererer SELECT med samme avrundingsregler som gamle qc_round().
+#' Avrunder bare ved eksport, uten å endre DuckDB-tabellen.
+#'
+#' @inheritParams make_flagged_cubes con
+#' @param source Tabell i DuckDB.
+#' @return SQL SELECT-uttrykk.
+#' @keywords internal
+#' @noRd
+qc_round_sql <- function(con, source) {
+  cols <- khtools::duckdb_get_columns(con, source)
+  # Alle verdikolonner skal avrundes
+  values <- identify_coltypes(cols)$vals.new
+
+  # Avrundingsregler fra qc_round()
+  round0 <- values[grepl("^(SPVFLAGG|RATE\\.n)($|_)", values)]
+  round1 <- values[grepl("TELLER|NEVNER", numeric_cols) & !grepl("_reldiff", values)]
+  round2 <- values[grepl("^RATE|^SMR|MEIS|MIN$|MAX$|LOW$|HIGH$|.*wq\\d{2}$",values, perl = TRUE) |
+                     grepl("_reldiff", values)]
+
+  digits <- stats::setNames(rep(NA_integer_, length(cols)), cols)
+  digits[round2] <- 2L
+  digits[round1] <- 1L
+  digits[round0] <- 0L
+
+  select_cols <- vapply(cols, function(col) {
+    quoted <- khtools::sql_quote_I(con, col)
+    n <- digits[[col]]
+    if(is.na(n)) return(as.character(quoted))
+    sprintf("ROUND(%s, %d) AS %s", quoted, n, quoted)
+  }, character(1))
+
+  sprintf("SELECT %s FROM %s",
+          paste(select_cols, collapse = ",\n"),
+          khtools::sql_quote_I(con, source))
+}
+

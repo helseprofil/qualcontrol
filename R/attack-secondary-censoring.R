@@ -33,7 +33,7 @@ decode_triangles <- function(dim, naboprikkdims, specs){
 
 find_specs <- function(path, geolevels){
   cubefile <- gsub("^QC_|.csv$|.parquet$", "", basename(path))
-  specpath <- file.path(getOption("qualcontrol.root"), getOption("qualcontrol.files"), "STATBANK/SPECS")
+  specpath <- getOption("kh.paths")$kube$statbank$specs
   specfile <- list.files(specpath, pattern = cubefile, full.names = T)
   if(length(specfile) == 1){
     cat("\n* Henter specs fra specs-fil")
@@ -43,9 +43,9 @@ find_specs <- function(path, geolevels){
   } else {
     cat("\n* Henter specs fra ACCESS")
     cubename <- gsub("_\\d{4}-\\d{2}-\\d{2}-\\d{2}-\\d{2}|\\.csv$|.parquet$", "", cubefile)
-    con <- ConnectKHelsa()
-    on.exit(RODBC::odbcCloseAll())
-    specs <- data.table::setDT(RODBC::sqlQuery(con, paste0("SELECT * FROM KUBER WHERE KUBE_NAVN=", SQLstring(cubename)), as.is = TRUE))
+    khcon <- khtools::connect_access(getOption("kh.paths")$database$khelsa)
+    on.exit(DBI::dbDisconnect(khcon), add = TRUE)
+    specs <- data.table::setDT(DBI::dbGetQuery(khcon, sprintf("SELECT * FROM KUBER WHERE KUBE_NAVN='%s'", cubename)))
     specs <- specs[, .SD, .SDcols = grep("^PRIKK_|^Stata_PRIKK|^Stata_nabopr", names(specs), value = T)]
   }
   naboprikkcols <- grep("nabopr", names(specs), value = T)

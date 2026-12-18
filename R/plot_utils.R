@@ -13,13 +13,12 @@ get_plotsavefolder <- function(cubename,
                                               "TimeSeries_country",
                                               "Diff_timetrends")){
   plotfolder <- match.arg(plotfolder)
-  path <- file.path(getOption("qualcontrol.root"),
-                    getOption("qualcontrol.output"),
-                    getOption("qualcontrol.year"),
+  path <- file.path(getOption("kh.paths")$qc$output,
+                    getOption("qualcontrol.profileyear"),
                     cubename,
                     "PLOTT",
                     plotfolder)
-  if(!dir.exists(path)) generate_qcfolders(cubename, year = getOption("qualcontrol.year"))
+  if(!dir.exists(path)) generate_qcfolders(cubename, year = getOption("qualcontrol.profileyear"))
   return(path)
 }
 
@@ -124,7 +123,7 @@ get_plot_cols <- function(dt, change, colinfo, plot = c("bp", "ts")){
   cols <- list()
 
   cols$plotvalue <- attributes(dt)$outlier
-  if(is.null(cols$plotvalue)) cols$plotvalue <- select_outlier_pri(dt, colinfo = colinfo)
+  if(is.null(cols$plotvalue)) cols$plotvalue <- select_outliercol(colinfo = colinfo)
   cols$outlier <- "OUTLIER"
   cols$newoutlier <- "NEW_OUTLIER"
   if(plot == "bp"){

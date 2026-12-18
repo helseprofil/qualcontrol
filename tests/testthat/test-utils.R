@@ -21,11 +21,10 @@ test_that("get_cubename and cubedatetag works", {
 
 test_that("generate_qcfolders works", {
   skip_if(getOption("qualcontrol.skipslowtest"), "Skipping generate_qcfolders-test")
-  orgyear <- getOption("qualcontrol.year")
+  orgyear <- getOption("qualcontrol.profileyear")
 
   generate_qcfolders(cube = "TESTKUBENAVN", year = "TESTFOLDER")
-  testroot <- file.path(getOption("qualcontrol.root"),
-                        getOption("qualcontrol.output"),
+  testroot <- file.path(getOption("kh.paths")$qc$output,
                         "TESTFOLDER")
 
   cubepath <- file.path(testroot, "TESTKUBENAVN")
@@ -57,8 +56,7 @@ test_that("generate_qcfolders works", {
 
   options(qualcontrol.year = 9999)
   generate_qcfolders(cube = "TESTKUBENAVN", year = NULL)
-  testroot2 <- file.path(getOption("qualcontrol.root"),
-                        getOption("qualcontrol.output"),
+  testroot2 <- file.path(getOption("kh.paths")$qc$output,
                         "9999")
 
   cubepath2 <- file.path(testroot2, "TESTKUBENAVN")
@@ -195,13 +193,14 @@ test_that("get_complete_strata works", {
 test_that("update_qcyear works", {
   configyear <- yaml::yaml.load_file(paste("https://raw.githubusercontent.com/helseprofil/config/main/config-qualcontrol.yml"))$year
   update_qcyear(year = 9999)
-  expect_equal(getOption("qualcontrol.year"), 9999)
+  expect_equal(getOption("qualcontrol.profileyear"), 9999)
   update_qcyear()
-  expect_equal(getOption("qualcontrol.year"), configyear)
+  expect_equal(getOption("qualcontrol.profileyear"), configyear)
 })
 
 test_that("get_plotsavefolder works", {
-  root <- file.path(getOption("qualcontrol.root"),getOption("qualcontrol.output"), getOption("qualcontrol.year"))
+  root <- file.path(getOption("kh.paths")$qc$output,
+                    getOption("qualcontrol.profileyear"))
 
   expect_equal(get_plotsavefolder("KUBENAME", "Boxplot"), file.path(root, "KUBENAME", "PLOTT", "Boxplot"))
   expect_equal(get_plotsavefolder("KUBENAME", "TimeSeries_change"), file.path(root, "KUBENAME", "PLOTT", "TimeSeries_change"))
@@ -211,19 +210,20 @@ test_that("get_plotsavefolder works", {
 
 test_that("create_empty_standard_dt works", {
   expect_no_error(x <- create_empty_standard_dt())
-  expect_equal(names(x), c(getOption("qualcontrol.standarddimensions"), getOption("qualcontrol.standardvalues")))
+  expect_equal(names(x), c(getOption("kh.dim.standard"), getOption("kh.val.standard")))
 })
 
 test_that("qc_round works", {
-  expect_null(qc_round(NULL))
+  expect_null(qc_round_dt(NULL))
   d <- create_empty_standard_dt()
   addcols <- c("MIN", "change_MAX", "LOW", "HIGH", "wq25",
                "RATE.n", "SPVFLAGG", "SPVFLAGG_diff", "TELLER_diff", "TELLER_reldiff",
                "MEIS_new", "MEIS_old", "MEIS_diff", "MEIS_reldiff", "NO_ROUNDING")
   d[, (addcols) := NA_real_]
   target <- data.table::copy(d)
-  d[, names(.SD) := as.numeric(1.234), .SDcols = names(d)[names(d) %notin% getOption("qualcontrol.alldimensions")]]
-  expect_no_error(d <- qc_round(d))
+  vals <- identify_coltypes(names(d))$vals.new
+  d[, names(.SD) := as.numeric(1.234), .SDcols = vals]
+  expect_no_error(d <- qc_round_dt(d))
 
   target[, let(TELLER = 1.2,
                sumTELLER = 1.2,

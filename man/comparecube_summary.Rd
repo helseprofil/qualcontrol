@@ -17,5 +17,5 @@ Generate a table estimating, for each strata by GEOniv/value column,
 the number of identical/different rows, new/expired censored observations,
 and mean/min/max diff / reldiff.
 
-Uses \code{\link[=qc_round]{qc_round()}} on the data to eliminate very marginal differences.
+Uses \code{\link[=qc_round_dt]{qc_round_dt()}} on the data to eliminate very marginal differences.
 }

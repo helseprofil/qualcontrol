@@ -14,11 +14,11 @@ check_censoring <- function(dt = newcube){
   colinfo <- identify_coltypes(dt)
 
   # Find censoring limits from ACCESS
-  con <- ConnectKHelsa()
-  on.exit(RODBC::odbcClose(con), add = T)
-
-  limits <- RODBC::sqlQuery(con, paste0("SELECT PRIKK_T, PRIKK_N, Stata_PRIKK_T, Stata_PRIKK_N FROM KUBER WHERE KUBE_NAVN=",
-                                        SQLstring(cubename)))
+  khcon <- khtools::connect_access(getOption("kh.paths")$database$khelsa)
+  on.exit(DBI::dbDisconnect(khcon), add = TRUE)
+  limits <- data.table::setDT(DBI::dbGetQuery(khcon,
+                                              sprintf("SELECT PRIKK_T, PRIKK_N, Stata_PRIKK_T, Stata_PRIKK_N FROM KUBER WHERE KUBE_NAVN='%s'",
+                                                      cubename)))
   if(nrow(limits) == 0){
     stop("KUBE ", cubename, " not found in ACCESS::KUBER")
   }

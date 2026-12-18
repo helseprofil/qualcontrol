@@ -4,27 +4,20 @@
 \alias{make_comparecube}
 \title{make_comparecube}
 \usage{
-make_comparecube(
-  cube.new = newcube,
-  cube.old = oldcube,
-  outliers = TRUE,
-  dumps = getOption("qualcontrol.dumps")
-)
+make_comparecube(con, outliers = TRUE, dumps = getOption("qualcontrol.dumps"))
 }
 \arguments{
-\item{cube.new}{new file, default = newcube}
+\item{con}{DuckDB-tilkobling.}
 
-\item{cube.old}{old file, default = oldcube. Can be NULL.}
+\item{outliers}{Skal ekstremverdier beregnes? Standard TRUE.}
 
-\item{outliers}{should outliers be flagged using \code{\link[=flag_outliers]{flag_outliers()}}?}
-
-\item{dumps}{which files to save, defaults to getOption("qualcontrol.dumps"). For no dumps, set to NULL.}
-
-\item{overwrite}{should existing files (exact filename) be overwritten?}
+\item{dumps}{Tabeller som skal eksporteres til CSV.
+NULL betyr ingen eksport.}
 }
 \value{
-flagged cube objects, comparecube, and saved csv-files if requested.
+Usynlig NULL.
 }
 \description{
-make_comparecube
+Oppretter flaggede kuber og sammenligner ny og gammel kube.
+Eksporterer valgte tabeller til CSV dersom dumps er angitt.
 }

@@ -2,16 +2,23 @@
 % Please edit documentation in R/check-columns.R
 \name{compare_dimensions}
 \alias{compare_dimensions}
-\title{compare_dimensions}
+\title{Sammenlign dimensjonsnivåer}
 \usage{
-compare_dimensions(cube.new = newcube, cube.old = oldcube)
+compare_dimensions()
 }
-\arguments{
-\item{cube.new}{New cube}
-
-\item{cube.old}{Old cube, or NULL}
+\value{
+En \code{data.table} med dimensjonsnavn, antall nivåer og
+eventuelle nye og utgåtte nivåer.
 }
 \description{
-Compares the unique levels of each dimension in the new file.
-Checks if any levels are new (not in the old file) or expired (not in the new file).
+Sammenligner dimensjonene i \code{newcube} og \code{oldcube} i DuckDB.
+
+Beregner antall unike nivåer i hver dimensjon i \code{newcube},
+og identifiserer nye og utgåtte nivåer sammenlignet med \code{oldcube}.
+
+Nye og utgåtte GEO-koder skrives ut i konsollen og vises som
+"Se egen liste" i resultattabellen.
+
+Dersom \code{oldcube} ikke finnes, rapporteres bare antall nivåer
+i hver dimensjon i \code{newcube}.
 }
