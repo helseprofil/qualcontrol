@@ -602,6 +602,7 @@ save_cube_dumps <- function(con, dumps = getOption("qualcontrol.dumps")){
   path <- get_dump_folder(cubename)
 
   # Eksporter ønskede tabeller
+  khtools::msg("Skriver fildumper")
   for (dump in dumps) save_dump(con = con, dump = dump, path = path)
   invisible(NULL)
 }
@@ -658,6 +659,7 @@ save_dump <- function(con, dump, path) {
     sql <- sprintf("SELECT * FROM (%s) WHERE GEOniv IS DISTINCT FROM 'V'", sql)
   }
 
+  khtools::msg("--", filename)
   khtools::duckdb_save_file(con = con,
                             source = sql,
                             filepath = filepath)

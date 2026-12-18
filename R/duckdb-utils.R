@@ -43,6 +43,10 @@ get_qc_meta <- function(con, name, key) {
 #' @keywords internal
 #' @noRd
 msg_qc_cubename <- function(con) {
+  if (!"qc_meta" %in% khtools::duckdb_get_tables(con)) {
+    return(invisible(NULL))
+  }
+
   cubename <- get_qc_meta(con, "general", "cubename")
 
   if (length(cubename) != 1L || is.na(cubename) || !nzchar(cubename)) {
@@ -55,16 +59,31 @@ msg_qc_cubename <- function(con) {
 
 #' @keywords internal
 #' @noRd
-qc_connect <- function(){
+qc_connect <- function(dbname = NULL){
+
+  default <- is.null(dbname)
+
+  if(default){
+    dbname <- getOption("kh.workdb")$qualcontrol
+  }
+
   tryCatch(
     khtools::duckdb_connect(
-      dbname = getOption("kh.workdb")$qualcontrol
+      dbname = dbname
     ),
     error = function(e){
+
+      if(default){
+        stop(
+          "QC-arbeidsdatabasen kunne ikke \u00e5pnes.\n",
+          "Kj\u00f8r qualcontrol::readfiles() for å opprette databasen ",
+          "og laste inn kubefilene f\u00f8r videre kvalitetskontroll.\n",
+          "Opprinnelig feil: ", conditionMessage(e),
+          call. = FALSE)
+      }
       stop(
-        "QC-arbeidsdatabasen kunne ikke åpnes.\n",
-        "Kjør qualcontrol::readfiles() for å opprette databasen ",
-        "og laste inn kubefilene før videre kvalitetskontroll.\n",
+        sprintf("Arbeidsdatabasen '%s' kunne ikke \u00e5pnes.\n", dbname),
+        "Kontroller at databasen eksisterer og er tilgjengelig.\n",
         "Opprinnelig feil: ", conditionMessage(e),
         call. = FALSE
       )

@@ -541,7 +541,7 @@ qc_round_sql <- function(con, source) {
 
   # Avrundingsregler fra qc_round()
   round0 <- values[grepl("^(SPVFLAGG|RATE\\.n)($|_)", values)]
-  round1 <- values[grepl("TELLER|NEVNER", numeric_cols) & !grepl("_reldiff", values)]
+  round1 <- values[grepl("TELLER|NEVNER", values) & !grepl("_reldiff", values)]
   round2 <- values[grepl("^RATE|^SMR|MEIS|MIN$|MAX$|LOW$|HIGH$|.*wq\\d{2}$",values, perl = TRUE) |
                      grepl("_reldiff", values)]
 
