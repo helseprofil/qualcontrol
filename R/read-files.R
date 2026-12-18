@@ -1,15 +1,16 @@
-#' @title readcubes
+#' @title readfiles
 #' @description
-#' Reads cube files for quality control routines
-#' @param cube.new Full name of new cube file, including date-tag
-#' @param recode.new TRUE/FALSE, recode GEO-codes in new cube?
-#' @param cube.old Full name of new cube file, including date-tag
-#' @param recode.old TRUE/FALSE, recode GEO-codes in old cube?
-#' @param comparecube TRUE/FALSE, should comparecube be generated (default = TRUE)
-#' @param outliers Should outliers be detected and flagged?
-#' @param dumps save csv-files? Available options are `comparecube`, `newcube_flag`, and `oldcube_flag`
+#' Oppretter en lokal DuckDB-arbeidsdatabase og leser nye og gamle
+#' kubefiler direkte fra Parquet.
 #'
-#' @returns New and old file with attributes
+#' @param cube.new Filnavn med datotag for ny kube.
+#' @param recode.new Skal geografiske koder i ny kube omkodes?
+#' @param cube.old Filnavn med datotag for gammel kube, eller NULL.
+#' @param recode.old Skal geografiske koder i gammel kube omkodes?
+#' @param comparecube Beholdes midlertidig for bakoverkompatibilitet.
+#' @param outliers Beholdes midlertidig for bakoverkompatibilitet.
+#' @param dumps Beholdes midlertidig for bakoverkompatibilitet.
+#' @param geoyear Referanseår for geografisk omkoding.
 #' @export
 readfiles <- function(cube.new = NULL,
                       recode.new = FALSE,
@@ -18,102 +19,50 @@ readfiles <- function(cube.new = NULL,
                       comparecube = TRUE,
                       outliers = TRUE,
                       dumps = getOption("qualcontrol.dumps"),
-                      useduck = TRUE){
-  clean_environment()
-  readfiles_checkargs(cube.new, cube.old, recode.new, recode.old, comparecube, outliers)
+                      geoyear = getOption("qualcontrol.geoyear")){
 
-  cubename <- gsub("^QC_|_\\d{4}-\\d{2}-\\d{2}-\\d{2}-\\d{2}|\\.csv$|.parquet$", "", cube.new)
-  generate_qcfolders(cubename, year = getOption("qualcontrol.year"))
-  if(useduck){
-    disc_db <- find_duckdb_disc(cubename)
-    init_duckdb_local()
-    con <- connect_duckdb_local()
-    invisible(DBI::dbExecute(con, sprintf("ATTACH '%s' AS net", disc_db)))
-    on.exit(DBI::dbExecute(con, "DETACH net"), add = TRUE)
-    on.exit(DBI::dbDisconnect(con, shutdown = FALSE), add = TRUE)
+  readfiles_checkargs(cube.new = cube.new, cube.old = cube.old,
+                      recode.new = recode.new, recode.old = recode.old,
+                      comparecube = comparecube, outliers = outliers)
 
-    # NEWCUBE
-    exist_newcube <- check_if_table_exist_duck_disc(con = con, table = cube.new)
-    if(exist_newcube){
-      cat("\n- Henter newcube fra database")
-      copy_table_from_duck_disc_to_local(con = con, table = cube.new, newname = "newcube")
-    } else {
-      cat("\n- Leser newcube fra scratch og skriver til database")
-      load_cubefile_to_duck(con = con, cubefile = cube.new, georecode = recode.new, newname = "newcube")
-    }
-
-    # OLDCUBE
-    if(!is.null(cube.old)){
-      exist_oldcube <- check_if_table_exist_duck_disc(con = con, table = cube.old)
-      if(exist_oldcube){
-        cat("\n- Henter oldcube fra database")
-        copy_table_from_duck_disc_to_local(con = con, table = cube.old, newname = "oldcube")
-      } else {
-        cat("\n- Leser oldcube fra scratch og skriver til database")
-        load_cubefile_to_duck(con = con, cubefile = cube.old, georecode = recode.old, newname = "oldcube")
-      }
-    }
-
-    init_qc_meta(con = con)
-    set_qc_meta(con = con, name = "general", key = "cubename", value = cubename)
-    set_qc_meta(con = con, name = "newcube", key = "filename", value = cube.new)
-    set_qc_meta(con = con, name = "oldcube", key = "filename", value = cube.old)
-  } else {
-    newcube <- oldcube <- NULL
-
-    path <- find_cube(cube.new)
-    newcube <- read_cube(path)
-    newcube <- recode_geo(newcube, recode.new)
-    collect_censor_information(dt = newcube)
-    newcube <- add_geoparams(newcube)
-    assign("newcube", newcube, envir = .GlobalEnv)
-
-    if(!is.null(cube.old)){
-      path <- find_cube(cube.old)
-      oldcube <- read_cube(path)
-      oldcube <- recode_geo(oldcube, recode.old)
-      collect_censor_information(dt = oldcube)
-      oldcube <- add_geoparams(oldcube)
-      assign("oldcube", oldcube, envir = .GlobalEnv)
-    }
+  if((recode.new || recode.old) &&
+      (is.null(geoyear) || length(geoyear) != 1L || is.na(geoyear))) {
+    stop("'geoyear' må angis når recode.new eller recode.old er TRUE.", call. = FALSE)
   }
 
-  if(comparecube) make_comparecube(cube.new = newcube, cube.old = oldcube, outliers = outliers, dumps = dumps)
-}
+  cubename <- sub("^QC_|_\\d{4}-\\d{2}-\\d{2}-\\d{2}-\\d{2}(\\.parquet|\\.csv)?$", "", cube.new)
+  generate_qcfolders(cubename = cubename, year = getOption("qualcontrol.profileyear"))
+  con <- khtools::duckdb_init(dbname = getOption("kh.workdb")$qualcontrol)
+  on.exit(khtools::duckdb_disconnect(con), add = TRUE)
 
-#' @family duck
-check_if_table_exist_duck_disc <- function(con, table){
-  exist <- suppressMessages(DBI::dbExistsTable(DBI::Id(schema = "net", table = table), conn = con))
-  return(exist)
-}
+  init_qc_meta(con = con)
+  set_qc_meta(con = con, name = "general", key = "cubename", value = cubename)
+  set_qc_meta(con = con, name = "newcube", key = "filename", value = cube.new)
+  if(!is.null(cube.old)){
+    set_qc_meta(con = con, name = "oldcube", key = "filename", value = cube.old)
+  }
 
-#' @family duck
-copy_table_from_duck_disc_to_local <- function(con, table, newname){
-  invisible(
-    DBI::dbExecute(con, sprintf("CREATE OR REPLACE TABLE %s AS SELECT * FROM net.%s",
-                                DBI::dbQuoteIdentifier(con, newname),
-                                DBI::dbQuoteIdentifier(con, table)))
-  )
-}
+  geo_weights_load(con = con)
+  if(recode.new || recode.old) geo_recode_load(con = con, geoyear = geoyear)
 
-#' @family duck
-write_data_to_duck_disc <- function(con, table, data){
-  invisible(
-    DBI::dbWriteTable(con,
-                      name = DBI::Id(schema = "net", table = table),
-                      value = data,
-                      overwrite = TRUE)
-  )
-}
+  # Les inn ny og gammel kube
+  khtools::msg("Leser inn filer:")
+  qc_file_load_and_format(con = con,
+                          filename = cube.new,
+                          recode = recode.new,
+                          tablename = "newcube")
+  qc_file_load_and_format(con = con,
+                          filename = cube.old,
+                          recode = recode.old,
+                          tablename = "oldcube")
 
-load_cubefile_to_duck <- function(con, cubefile, georecode, newname){
-  path <- find_cube(cubefile)
-  cube <- read_cube(path)
-  cube <- recode_geo(cube, georecode)
-  collect_censor_information(dt = cube)
-  cube <- add_geoparams(cube)
-  write_data_to_duck_disc(con = con, table = cubefile, data = cube)
-  copy_table_from_duck_disc_to_local(con = con, table = cubefile, newname = newname)
+  if(comparecube) make_comparecube(con = con, outliers = outliers, dumps = dumps)
+
+  # LAG FLAGGEDE KUBER
+  # LAG COMPARECUBE - egne funksjoner
+  #
+
+  invisible(NULL)
 }
 
 #' @keywords internal
@@ -127,217 +76,441 @@ readfiles_checkargs <- function(cube.new, cube.old, recode.new, recode.old, comp
       !grepl(".*_\\d{4}-\\d{2}-\\d{2}-\\d{2}-\\d{2}(\\.csv)?$", cube.old))
     stop("cube.old must be NULL or provided in the format FILENAME_YYYY-MM-DD-hh-mm")
 
-  if(!is.logical(recode.new))
+  if(!is.logical(recode.new) || length(recode.new) != 1L || is.na(recode.new))
     stop("recode.new must be TRUE/FALSE")
 
-  if(!is.logical(recode.old))
+  if(!is.logical(recode.old) || length(recode.old) != 1L || is.na(recode.old))
     stop("recode.old must be TRUE/FALSE")
 
-  if(!is.logical(comparecube))
+  if(!is.logical(comparecube) || length(comparecube) != 1L || is.na(comparecube))
     stop("comparecube must be TRUE/FALSE")
 
-  if(!is.logical(outliers))
+  if(!is.logical(outliers) || length(outliers) != 1L || is.na(outliers))
     stop("outliers must be TRUE/FALSE")
 
   invisible()
 }
 
-#' @keywords internal
-#' @noRd
-find_cube <- function(cubename){
 
-  if(is.null(cubename)) return(NULL)
-  path <- file.path(getOption("qualcontrol.root"), getOption("qualcontrol.cubefiles"))
+# LES FIL ----
 
-  qc_files <- list.files(file.path(path, "QC"), pattern = cubename, full.names = T)
-  if(length(qc_files) == 1 && file.exists(qc_files)) return(qc_files)
-  if(length(qc_files) > 1){
-    parquet_file <- qc_files[grep(".parquet$", qc_files)]
-    if(length(parquet_file) == 1 && file.exists(parquet_file)) return(parquet_file)
-  }
-  if(length(qc_files) == 0){
-    qc_files <- list.files(file.path(path, "DATERT/csv"), pattern = cubename, full.names = T)
-    if(length(qc_files) == 1 && file.exists(qc_files)) return(qc_files)
-  }
-
-  if(length(qc_files) > 1) stop("> 1 file with the same name found:\n", paste0("- ", qc_files, collapse = "\n"))
-  if(length(qc_files) == 0) stop(cubename, " not found in QC or DATERT, check spelling")
-}
-
-#' @keywords internal
-#' @noRd
-read_cube <- function(filepath){
-  charcols <- getOption("qualcontrol.alldimensions")[!getOption("qualcontrol.alldimensions") %in% c("GEO", "KJONN", "UTDANN", "INNVKAT", "LANDBAK")]
-  filetype <- ifelse(grepl(".parquet$", filepath), "PARQUET", "CSV")
-  dt <- switch(filetype,
-               CSV = do_read_csv(filepath, charcols),
-               PARQUET = do_read_parquet(filepath, charcols))
-
-  # dt <- data.table::fread(filepath, encoding = "UTF-8")
-  # data.table::setattr(dt, "Filename", basename(filepath))
-
-  .orgnames <- names(data.table::copy(dt))
-  data.table::setnames(dt,
-                       old = names(getOption("qualcontrol.rename")),
-                       new = as.character(getOption("qualcontrol.rename")),
-                       skip_absent = T)
-  .newnames <- names(dt)
-
-  .diff <- ifelse(any(.orgnames != .newnames), "yes", "no")
-  # data.table::setattr(dt, "colnameinfo", list(orgnames = .orgnames, newnames = .newnames, diff = .diff))
-  cat(paste0("\ncube loaded: ", sub("(.*PRODUKTER/)", "", filepath), "\n"))
-  if(.diff == "yes"){list_renamecols(.orgnames, .newnames, type)}
-  if(grepl("ikkegeoprikket_", filepath)){is_valid_outcols(dt)}
-
-  return(dt)
-}
-
-set_cubeattributes <- function(dt, type = c("New", "Old"), filename = NULL){
-  data.table::setattr(dt, "Filename", filename)
-}
-
-do_read_parquet <- function(filepath, charcols){
-  file <- arrow::open_dataset(filepath)
-  readschema <- arrow::schema(lapply(names(file), function(x){
-    if(x %in% charcols){
-      arrow::Field$create(name = x, type = arrow::string())
-      } else {
-        arrow::Field$create(name = x, type = arrow::float64())
-      }
-    }))
-  file <- try(data.table::as.data.table(arrow::open_dataset(filepath, schema = readschema)))
-  if("try-error" %in% class(file)) stop("Error when reading file: ", filepath)
-  return(file)
-}
-
-do_read_csv <- function(filepath, charcols){
-  file <- data.table::fread(filepath, encoding = "UTF-8", colClasses = "character")
-  numcols <- names(file)[!names(file) %in% charcols]
-  file[, (numcols) := lapply(.SD, as.numeric), .SDcols = numcols]
-  return(file)
-}
-
-
-#' @keywords internal
-#' @noRd
-list_renamecols <- function(org, new){
-    namechange <- data.table::data.table(org, new)[org != new]
-    namechange <- namechange[, let(change = paste(org, "==>", new))][, change]
-    cat("\nColumns renamed:", paste("\n *", namechange))
-}
-
-#' @keywords internal
-#' @noRd
-is_valid_outcols <- function(dt){
-
-  outcols <- names(dt)[names(dt) %in% c("TELLER", "NEVNER", "sumTELLER", "sumNEVNER")]
-  if(length(outcols) > 0){
-    cat("\n\nNB! Filen inneholder ", paste(outcols, collapse = ", "), ". Er dette ok for ALLVIS?", sep = "")
-  }
-}
-
-#' @keywords internal
-#' @noRd
-recode_geo <- function(dt, recode){
-  if(!recode) return(dt)
-
-  geoyear <- attributes(.georecode)$year
-  recodings <- .georecode[old %in% dt$GEO][order(old)]
-  if(nrow(recodings) == 0) return(dt)
-
-  cat(paste0("\nRecoding ", nrow(recodings), " geographical codes to ", geoyear, "-codes"))
-  dt[, let(origgeo = GEO)]
-  dt[recodings, on = setNames("old", "GEO"), GEO := i.current]
-
-  geo99 <- dt[grepl("99$", GEO), .N]
-  if(geo99 > 0) cat("\n - ", geo99, " rows recoded to invalid 99-geocodes")
-
-  data.table::setattr(dt, "GEOrecode", list(orgcodes = recodings$old, newcodes = recodings$current))
-  return(dt)
-}
-
-#' @keywords internal
-#' @noRd
+#' @title qc_file_load_and_format
 #' @description
-#' Adds columns GEOniv to identify geographical levels and WEIGHTS to represent population size.
-#' Uses population info from "sysdata.rda", stored as the internal object .popinfo
-#' Adds the columns by reference, no need to overwrite object.
-#' If invalid 99-geocodes are found, they are set manually to FKBV depending on nchar(GEO)
-#' @examples
-#' # add_geoparams(dt)
-add_geoparams <- function(dt){
-  dt <- collapse::join(dt, .popinfo, on = "GEO", verbose = 0)
-  if(any(is.na(collapse::funique(dt$GEOniv)))){
-    dt[is.na(GEOniv), GEOniv := data.table::fcase(nchar(GEO) %in% c(1,2), "F",
-                                                  nchar(GEO) %in% c(3,4), "K",
-                                                  nchar(GEO) %in% c(5,6), "B",
-                                                  nchar(GEO) %in% c(9,10), "V")]
-  }
-  dt[, GEOniv := droplevels(GEOniv)]
-  dt[is.na(WEIGHTS), let(WEIGHTS = 0)]
-  return(dt)
+#' Leser en QC-fil fra Parquet til DuckDB og klargjør den
+#' for kvalitetskontroll.
+#'
+#' Standardiserer kolonnenavn under innlesing, utfører eventuell
+#' geografisk omkoding og legger til GEOniv og WEIGHTS.
+#'
+#' @param con Tilkobling til arbeidsdatabasen i DuckDB.
+#' @param filename Filnavn inkludert datotag, uten QC_ og .parquet.
+#' @param recode Om GEO skal omkodes til gjeldende geografiske koder.
+#' @param tablename Navn på tabellen som skal opprettes.
+#'
+#' @return Usynlig NULL. Oppdaterer angitt tabell i DuckDB.
+#' @keywords internal
+#' @noRd
+qc_file_load_and_format <- function(con, filename, recode, tablename){
+
+  if(is.null(filename)) return(invisible(NULL))
+  khtools::msg(sprintf("- %s = %s", tablename, filename))
+
+  qc_file_load(con = con, filename = filename, tablename = tablename)
+
+  if(recode) geo_recode_apply(con = con, tablename = tablename)
+
+  prikkeinfo_add(con = con, tablename = tablename)
+  geo_level_add(con = con, tablename = tablename)
+  geo_weights_add(con = con, tablename = tablename)
+
+  invisible(NULL)
 }
 
-#' @title collect_censor_information
+## INNLESING ----
+
+#' @title qc_file_load
 #' @description
-#' If information on secondary censoring is only provided splitted into naboprikketIOmgX-columns,
-#' collect them into column naboprikket (0|1). If naboprikket exists, only keep this column. If no
-#' secondary censoring column exist, add naboprikket = NA_real_
-#' @param dt data
+#' Leser en QC-fil fra Parquet direkte inn i DuckDB.
+#' Standardiserer kolonnenavn basert på qualcontrol.rename
+#' og skriver ut hvilke kolonner som er omdøpt.
+#'
+#' @inheritParams qc_file_load_and_format con filename tablename
+#' @return Usynlig NULL.
 #' @keywords internal
 #' @noRd
-collect_censor_information <- function(dt){
-  for(col in getOption("qualcontrol.prikkeinfo")){
-    if(col %in% names(dt)){
-      data.table::set(dt, j = col, value = as.integer(dt[[col]]))
-    } else {
-      data.table::set(dt, j = col, value = NA_integer_)
-    }
-  }
+qc_file_load <- function(con, filename, tablename){
 
-  naboprikkcols <- grep("^naboprikketIomg", names(dt), value = T)
-  if("naboprikket" %in% names(dt)){ # Future standard from khfunctions
-    dt[, naboprikket := as.integer(naboprikket)]
-    if(length(naboprikkcols) > 0) dt[, (naboprikkcols) := NULL]
-    return(invisible(NULL))
-  }
+  path <- qc_file_find(filename = filename)
+  cols <- qc_file_get_cols(con = con, path = path, tablename = tablename)
 
-  if(length(naboprikkcols) > 0){
-    dt[, naboprikket := 0L]
-    idx <- which(rowSums(dt[, .SD, .SDcols = naboprikkcols]) > 0)
-    data.table::set(dt, i = idx, j = "naboprikket", value = 1L)
-    dt[, (naboprikkcols) := NULL]
-    return(invisible(NULL))
-  }
+  sql <- sprintf("SELECT %s FROM read_parquet(%s)",
+                 cols,
+                 khtools::sql_quote_S(con, path))
 
-  dt[, naboprikket := NA_integer_]
-  return(invisible(NULL))
+  khtools::duckdb_drop_tables(con, tablename)
+  khtools::duckdb_create_new_table(con, tablename, sql)
+  invisible(NULL)
 }
 
+#' @title qc_file_find
+#' @description
+#' Finner filsti til QC-filen med parquet-format
+#'
+#' @inheritParams qc_file_load_and_format filename
+#'
+#' @return filsti til QC-filen
 #' @keywords internal
 #' @noRd
-add_csv <- function(string){
-  if(grepl(".*\\.csv$", string)) return(string)
-  return(paste0(string, ".csv"))
-}
+qc_file_find <- function(filename){
+  if(is.null(filename)) return(NULL)
+  path <- getOption("kh.paths")$kube$statbank$qc
+  expected_file <- paste0("QC_", filename, ".parquet")
+  qc_file <- file.path(path, expected_file)
 
-#' @keywords internal
-#' @noRd
-clean_environment <- function(){
-  dbfile <- file.path(fs::path_home(), "helseprofil/duck/qcduck.duckdb")
-  if(file.exists(dbfile)){
-    try({
-      con_tmp <- DBI::dbConnect(duckdb::duckdb(), dbdir = dbfile)
-      DBI::dbDisconnect(con_tmp, shutdown = TRUE)
-    }, silent = TRUE)
-    gc()
-    files <- c(dbfile,paste0(dbfile, ".wal"),paste0(dbfile, ".tmp"))
-    fs::file_delete(files[fs::file_exists(files)])
+  if(!file.exists(qc_file)){
+    stop(sprintf("Ingen fil funnet: %s", qc_file), call. = FALSE)
   }
 
-  allobjects <- ls(envir = globalenv())
-  rmobjects <- grep("newcube|oldcube|newcube_flag|oldcube_flag|comparecube|qcduck", allobjects)
-  if(length(rmobjects) > 0)
-  rm(list = allobjects[rmobjects], pos = globalenv())
+  return(qc_file)
 }
 
+#' @title qc_file_get_cols
+#' @description
+#' Henter kolonnenavn fra en Parquet-fil og bygger en SQL-kolonneliste
+#' med standardiserte navn basert på qualcontrol.rename.
+#' Rapporterer eventuelle omdøpinger.
+#'
+#' @inheritParams qc_file_load_and_format con tablename
+#' @param path Filsti til Parquet-filen fra qc_file_find.
+#'
+#' @return SQL-kolonneliste som tekst.
+#' @keywords internal
+#' @noRd
+qc_file_get_cols <- function(con, path, tablename){
+
+  sql <- sprintf("DESCRIBE SELECT * FROM read_parquet(%s)",
+                 khtools::sql_quote_S(con, path))
+  orgnames <- DBI::dbGetQuery(con, sql)$column_name
+  rename <- unlist(getOption("qualcontrol.rename"), use.names = TRUE)
+  newnames <- orgnames
+  idx <- match(orgnames, names(rename))
+  changed <- !is.na(idx)
+  newnames[changed] <- unname(rename[idx[changed]])
+  changed <- orgnames != newnames
+
+  if(anyDuplicated(tolower(newnames))){
+    stop(sprintf("Omd\u00f8ping av kolonner i %s gir duplikate kolonnenavn: %s",
+                 tablename,
+                 paste(newnames[duplicated(tolower(newnames))], collapse = ", ")),
+         call. = FALSE)
+  }
+
+  cols <- as.character(khtools::sql_quote_I(con, orgnames))
+  cols[changed] <- sprintf(
+    "%s AS %s",
+    cols[changed],
+    as.character(khtools::sql_quote_I(con, newnames[changed]))
+  )
+
+  if(any(changed)){
+    message(
+      "Leser inn ", tablename, " med f\u00f8lgende omd\u00f8pinger\n",
+      paste(
+        sprintf(" * %s => %s", orgnames[changed], newnames[changed]),
+        collapse = "\n"
+      )
+    )
+  }
+
+  paste(cols, collapse = ", ")
+}
+
+
+## HJELPEKOLONNER ----
+
+#' @title geo_recode_load
+#' @description
+#' Leser geografiske omkodinger fra geokodedatabasen og oppretter
+#' tabellen `georecode` i DuckDB.
+#'
+#' Henter oldCode og currentCode fra tabellene bydelXXXX,
+#' kommuneXXXX og fylkeXXXX, der XXXX er angitt geoår.
+#' Rader uten oldCode og rader der oldCode == currentCode utelates.
+#'
+#' Tabellen inneholder kolonnene `oldgeo` og `currentgeo`, og brukes
+#' til å erstatte GEO med gjeldende geografisk kode ved behov.
+#'
+#' @inheritParams qc_file_load_and_format con
+#' @param geoyear År for geografisk kodeverk.
+#'
+#' @return Usynlig NULL. Oppretter tabellen `georecode` i DuckDB.
+#' @keywords internal
+#' @noRd
+geo_recode_load <- function(con, geoyear){
+
+  if (is.null(geoyear) || length(geoyear) != 1L ||
+      is.na(geoyear) || !nzchar(as.character(geoyear))) {
+    stop("geoyear må være angitt.", call. = FALSE)
+  }
+
+  path <- getOption("kh.paths")$database$geo
+  con_geo <- khtools::connect_access(path)
+  on.exit(DBI::dbDisconnect(con_geo), add = TRUE)
+
+  tables <- sprintf("%s%s", c("fylke", "kommune", "bydel"), geoyear)
+
+  sql <- sprintf(
+    "SELECT oldCode AS oldgeo, currentCode AS currentgeo
+     FROM %s
+     WHERE oldCode IS NOT NULL
+       AND oldCode <> currentCode",
+    DBI::dbQuoteIdentifier(con_geo, tables)
+  )
+
+  sql <- paste(sql, collapse = "\nUNION ALL\n")
+
+  recodings <- data.table::as.data.table(DBI::dbGetQuery(con_geo, sql))
+
+  for(col in c("oldgeo", "currentgeo")){
+    data.table::set(recodings, j = col,
+                    value = data.table::fifelse(
+                      recodings[[col]] != "0" & nchar(recodings[[col]]) %in% c(1L, 3L, 5L),
+                      paste0("0", recodings[[col]]),
+                      recodings[[col]])
+    )
+  }
+
+  duplicates <- recodings[duplicated(oldgeo) | duplicated(oldgeo, fromLast = TRUE)]
+  if(nrow(duplicates)){
+    stop(sprintf("Duplikater i oldCode i geokodedatabasen:\n%s",
+                 paste(unique(duplicates$oldgeo), collapse = ", ")),
+         call. = FALSE)
+  }
+
+  khtools::duckdb_write_table(con = con,
+                              tablename = "georecode",
+                              data = recodings,
+                              temp = FALSE,
+                              overwrite = TRUE)
+
+  invisible(NULL)
+}
+
+#' @title geo_recode_apply
+#' @description
+#' Omkoder geografiske koder i en DuckDB-tabell ved hjelp av
+#' omkodingstabellen `georecode`, opprettet av `geo_recode_load()`.
+#'
+#' Erstatter GEO med currentgeo der GEO matcher oldgeo.
+#' Geografiske koder uten treff beholdes uendret.
+#'
+#' Oppdateringen utføres direkte i DuckDB uten å hente kuben inn i R.
+#'
+#' @inheritParams qc_file_load_and_format con tablename
+#'
+#' @return Usynlig NULL. Oppdaterer GEO i angitt tabell.
+#' @keywords internal
+#' @noRd
+geo_recode_apply <- function(con, tablename){
+
+  sql <- sprintf(
+    "UPDATE %s AS cube
+     SET GEO = recode.currentgeo
+     FROM georecode AS recode
+     WHERE cube.GEO = recode.oldgeo",
+    khtools::sql_quote_I(con, tablename)
+  )
+
+  invisible(DBI::dbExecute(con, sql))
+}
+
+#' @title geo_level_add
+#' @description
+#' Legger til geografisk nivå (GEOniv) i en DuckDB-tabell.
+#'
+#' Dersom GEOniv allerede finnes, beholdes eksisterende verdier.
+#' Manglende verdier bestemmes ut fra GEO.
+#'
+#' Geografiske nivåer:
+#' - L: Land
+#' - F: Fylke
+#' - K: Kommune
+#' - B: Bydel
+#' - V: Levekårssone
+#'
+#' @inheritParams qc_file_load_and_format con tablename
+#'
+#' @return Usynlig NULL. Oppdaterer tabellen direkte i DuckDB.
+#' @keywords internal
+#' @noRd
+geo_level_add <- function(con, tablename){
+  khtools::duckdb_ensure_columns(con = con,
+                                 table = tablename,
+                                 cols = c(GEOniv = "VARCHAR"))
+
+  sql <- sprintf(
+    "UPDATE %s
+     SET GEOniv = CASE
+       WHEN GEO = '0' THEN 'L'
+       WHEN LENGTH(GEO) = 2 THEN 'F'
+       WHEN LENGTH(GEO) = 4 THEN 'K'
+       WHEN LENGTH(GEO) = 6 THEN 'B'
+       WHEN LENGTH(GEO) = 10 THEN 'V'
+     END
+     WHERE GEOniv IS NULL",
+    khtools::sql_quote_I(con, tablename)
+  )
+
+  invisible(DBI::dbExecute(con, sql))
+  invisible(NULL)
+}
+
+#' @title geo_weights_load
+#' @description
+#' Leser befolkningstall fra en Parquet-fil og oppretter tabellen
+#' `popinfo` i DuckDB.
+#'
+#' Filnavn for befolkningsfilen hentes fra options qualcontrol.popfile
+#'
+#' Bruker samlet befolkning for begge kjønn og alle aldre
+#' fra siste tilgjengelige år.
+#'
+#' @inheritParams qc_file_load_and_format con
+#'
+#' @return Usynlig NULL. Oppretter tabellen `popinfo`.
+#' @keywords internal
+#' @noRd
+geo_weights_load <- function(con){
+
+  popfile <- getOption("qualcontrol.popfile")
+  pattern <- "^.+_[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{2}(\\.parquet)?$"
+  if(!grepl(pattern, popfile)) {
+    stop("Ugyldig filnavn i backend - config-qualcontrol.yml: qualcontrol.popfile: ", popfile,
+         "\nForventet format: BEFOLK_GK_2026-09-28-14-22.parquet")
+  }
+  popfile <- sub("\\.parquet$", "", popfile)
+  popfile <- sprintf("%s.parquet", popfile)
+  path <- file.path(getOption("kh.paths")$kube$statbank$dat$full, popfile)
+
+  if(!file.exists(path)) stop(sprintf("Befolkningsfilen finnes ikke: %s", path), call. = FALSE)
+
+  sql <- sprintf(
+    "SELECT GEO, TELLER AS WEIGHTS
+     FROM read_parquet(%s)
+     WHERE
+       ALDERl = 0 AND ALDERh = 120
+       AND KJONN = 0
+       AND AAR = (SELECT MAX(AAR) FROM read_parquet(%s))",
+    khtools::sql_quote_S(con, path),
+    khtools::sql_quote_S(con, path)
+  )
+
+  khtools::duckdb_drop_tables(con, "popinfo")
+  khtools::duckdb_create_new_table(con, "popinfo", sql)
+
+  invisible(NULL)
+}
+
+#' @title geo_weights_add
+#' @description
+#' Legger til befolkningsvekter (WEIGHTS) i en DuckDB-tabell.
+#'
+#' Henter vektene fra tabellen `popinfo`, som opprettes av
+#' `geo_weights_load()`.
+#'
+#' Befolkningsvektene matches på GEO og er uavhengige av
+#' observasjonsåret i kuben.
+#'
+#' Geografiske koder uten treff i popinfo får WEIGHTS = 0
+#' Eksisterende WEIGHTS-verdier erstattes med gjeldende vekter.
+#'
+#' @inheritParams qc_file_load_and_format con tablename
+#'
+#' @return Usynlig NULL. Oppdaterer WEIGHTS i angitt tabell.
+#' @keywords internal
+#' @noRd
+geo_weights_add <- function(con, tablename){
+
+  khtools::duckdb_ensure_columns(con = con, table = tablename, cols = c(WEIGHTS = "DOUBLE"))
+
+  sql <- sprintf(
+    "UPDATE %s AS cube
+     SET WEIGHTS = COALESCE((
+       SELECT pop.WEIGHTS
+       FROM popinfo AS pop
+       WHERE pop.GEO = cube.GEO
+     ), 0)",
+    khtools::sql_quote_I(con, tablename)
+  )
+
+  invisible(DBI::dbExecute(con, sql))
+  invisible(NULL)
+}
+
+#' @title prikkeinfo_add
+#' @description
+#' Sørger for at alle standardiserte prikkekolonner finnes
+#' i en DuckDB-tabell.
+#'
+#' Kolonnene hentes fra getOption("kh.prikkeinfo").
+#' Eksisterende prikkekolonner og verdier beholdes uendret.
+#' Manglende prikkekolonner opprettes som INTEGER med NULL.
+#'
+#' Dersom naboprikket mangler, men eldre kolonner med prefikset
+#' naboprikketIomg finnes, beregnes naboprikket fra disse.
+#' Naboprikket settes til 1 dersom minst én kolonne er positiv,
+#' ellers 0. Manglende verdier i disse kolonnene behandles som 0.
+#'
+#' Dersom verken naboprikket eller eldre naboprikketIomg-kolonner
+#' finnes, opprettes naboprikket med NULL.
+#'
+#' Alle operasjoner utføres direkte i DuckDB.
+#'
+#' @inheritParams qc_file_load_and_format con tablename
+#'
+#' @return Usynlig NULL. Oppdaterer angitt tabell i DuckDB.
+#' @keywords internal
+#' @noRd
+prikkeinfo_add <- function(con, tablename){
+
+  cols <- khtools::duckdb_get_columns(con, tablename)
+  prikkcols <- getOption("kh.prikkeinfo")
+
+  # Finn eldre naboprikkekolonner
+  nabocols <- grep("^naboprikketIomg", cols, value = TRUE)
+
+  # Opprett manglende standardiserte prikkekolonner med NULL
+  missing <- setdiff(prikkcols, cols)
+
+  if(length(missing)){
+    khtools::duckdb_ensure_columns(
+      con = con,
+      table = tablename,
+      cols = stats::setNames(rep("INTEGER", length(missing)), missing)
+    )
+  }
+
+  # Beregn naboprikket fra eldre kolonner dersom nødvendig
+  if("naboprikket" %in% missing && length(nabocols)){
+
+    sql <- sprintf(
+      "UPDATE %s
+       SET naboprikket = CASE
+         WHEN GREATEST(%s) > 0 THEN 1
+         ELSE 0
+       END",
+      khtools::sql_quote_I(con, tablename),
+      paste(
+        sprintf(
+          "COALESCE(%s, 0)",
+          khtools::sql_quote_I(con, nabocols)
+        ),
+        collapse = ", "
+      )
+    )
+
+    invisible(DBI::dbExecute(con, sql))
+  }
+
+  invisible(NULL)
+}
