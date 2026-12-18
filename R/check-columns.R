@@ -1,80 +1,228 @@
-#' @title CompareCols
+#' @title compare_colnames
 #' @description
-#' Compare the columns across two cubes files
-#' Report whether any new (not in old), or expired (not in new) columns are present.
-#'
-#' @param data1 New cube
-#' @param data2 Old cube or NULL
+#' Compares column names between new and old cubes in DuckDB.
+#' Reports new, expired and uncensored columns.
 #' @export
-compare_colnames <- function(cube.new = newcube,
-                             cube.old = oldcube){
+compare_colnames <- function() {
+  qccon <- qc_connect()
+  on.exit(khtools::duckdb_disconnect(qccon), add = TRUE)
+  msg_qc_cubename(qccon)
 
-  if(is.null(cube.new)) stop("cube.new must be provided")
+  if(!khtools::duckdb_table_exists(qccon, "newcube")){
+    stop("newcube finnes ikke i databasen, kjør readfiles() for å laste inn filer")
+  }
 
-  if(is.null(cube.old)){
-    cat(paste0("Columns in new cube: ", paste(names(cube.new), collapse = ", ")))
+  new.cols <- setdiff(khtools::duckdb_get_columns(qccon, "newcube"), .qc_misc_cols)
+
+  if(!khtools::duckdb_table_exists(qccon, "oldcube")){
+    cat("Kolonner i newcube: ", paste(new.cols, collapse = ", "))
     return(invisible(NULL))
   }
 
-  misccols <- c("GEOniv", "WEIGHTS", "origgeo")
+  old.cols <- setdiff(khtools::duckdb_get_columns(qccon, "oldcube"), .qc_misc_cols)
+  new.uprikk <- grep("_uprikk$", new.cols, value = T)
+  old.uprikk <- grep("_uprikk$", old.cols, value = T)
 
-  cube.new.cols <- names(cube.new)[names(cube.new) %notin% misccols & !grepl("_uprikk", names(cube.new))]
-  newcols <- cube.new.cols[cube.new.cols %notin% c(names(cube.old))]
-  expcols <- names(cube.old)[names(cube.old) %notin% c(names(cube.new), misccols) & !grepl("_uprikk", names(cube.old))]
-  uprikkcols <- grep("_uprikk$", names(cube.new), value = T)
+  newcols <- setdiff(new.cols, c(new.uprikk, old.cols))
+  expcols <- setdiff(old.cols, c(old.uprikk, new.cols))
 
-  msgnew <- data.table::fcase(length(newcols) == 0, "\n- No new columns.",
-                              default = paste0("\n- New columns found: ", paste(newcols, collapse = ", ")))
-  msgexp <- data.table::fcase(length(expcols) == 0, "\n- No expired columns.",
-                              default = paste0("\n- Expired columns found: ", paste(expcols, collapse = ", ")))
-  msguprikk <- data.table::fcase(length(uprikkcols) == 0, "\n-No '_uprikk'-columns in new file",
-                                 default = paste0("\n- New file _uprikk columns: ", paste(uprikkcols, collapse = ", ")))
+  msgnew <- if(length(newcols) == 0){
+    "\n- No new columns."
+  } else {
+    sprintf("\n- New columns found: %s", paste(newcols, collapse = ", "))
+  }
 
-  cat("- Columns in new file: ", paste(cube.new.cols, collapse = ", "))
-  cat(msgnew)
-  cat(msgexp)
-  cat(msguprikk)
+  msgexp <- if(length(expcols) == 0){
+    "\n- No expired columns."
+  } else {
+    sprintf("\n- Expired columns found: %s", paste(expcols, collapse = ", "))
+  }
+
+  msguprikk <- if(length(new.uprikk) == 0){
+    "\n- No '_uprikk'-columns in new file"
+  } else {
+    sprintf("\n- New file _uprikk columns: %s", paste(new.uprikk, collapse = ", "))
+  }
+
+  cat("- Columns in new file: ", paste(new.cols, collapse = ", "))
+  cat(msgnew, msgexp, msguprikk, sep = "")
+
+  invisible(NULL)
 }
 
-#' @title compare_dimensions
+#' @title Sammenlign dimensjonsnivåer
 #' @description
-#' Compares the unique levels of each dimension in the new file.
-#' Checks if any levels are new (not in the old file) or expired (not in the new file).
+#' Sammenligner dimensjonene i `newcube` og `oldcube` i DuckDB.
 #'
-#' @param cube.new New cube
-#' @param cube.old Old cube, or NULL
+#' Beregner antall unike nivåer i hver dimensjon i `newcube`,
+#' og identifiserer nye og utgåtte nivåer sammenlignet med `oldcube`.
 #'
+#' Nye og utgåtte GEO-koder skrives ut i konsollen og vises som
+#' "Se egen liste" i resultattabellen.
+#'
+#' Dersom `oldcube` ikke finnes, rapporteres bare antall nivåer
+#' i hver dimensjon i `newcube`.
+#'
+#' @return En `data.table` med dimensjonsnavn, antall nivåer og
+#' eventuelle nye og utgåtte nivåer.
 #' @export
-compare_dimensions <- function(cube.new = newcube,
-                               cube.old = oldcube){
+compare_dimensions <- function() {
 
-  if(is.null(cube.new)) stop("cube.new must be provided")
-  colinfo <- identify_coltypes(cube.new, cube.old)
+  qccon <- qc_connect()
+  on.exit(khtools::duckdb_disconnect(qccon), add = TRUE)
+  msg_qc_cubename(qccon)
 
-  out <- list(Dimension = colinfo$dims.new)
-  dimlength <- length(out$Dimension)
-
-  n_lev <- integer(dimlength)
-  for(i in 1:dimlength) {
-    dim <- out$Dimension[i]
-    n_lev[i] <- length(unique(cube.new[[dim]]))
+  if(!khtools::duckdb_table_exists(qccon, "newcube")){
+    stop("newcube finnes ikke i databasen, kjør readfiles() for å laste inn filer")
   }
-  out[["N levels"]] <- n_lev
 
-  if(!is.null(cube.old)){
-    new_lev <- character(dimlength)
-    exp_lev <- character(dimlength)
+  has.old <- khtools::duckdb_table_exists(qccon, "oldcube")
+  new.cols <- khtools::duckdb_get_columns(qccon, "newcube")
+  old.cols <- if(has.old) khtools::duckdb_get_columns(qccon, "oldcube") else NULL
 
-    for(i in 1:dimlength){
-      dim <- out$Dimension[i]
-      new <- unique(cube.new[[dim]][cube.new[[dim]] %notin% cube.old[[dim]]])
-      exp <- unique(cube.old[[dim]][cube.old[[dim]] %notin% cube.new[[dim]]])
-      new_lev[i] <- ifelse(length(new) == 0, "", paste0(new, collapse = ", "))
-      exp_lev[i] <- ifelse(length(exp) == 0, "", paste0(exp, collapse = ", "))
+  colinfo <- identify_coltypes(new.cols, old.cols)
+  dims <- if(has.old){
+    colinfo$commondims
+  } else {
+    colinfo$dims.new
+  }
+
+  out <- data.table::data.table(Dimension = dims,
+                                `N levels` = integer(length(dims)))
+
+  if(has.old){
+    out[, let(`New levels` = "", `Expired levels` = "")]
+  }
+
+  geo.new <- character()
+  geo.old <- character()
+
+  for(i in seq_along(dims)){
+    dim <- dims[[i]]
+    qdim <- khtools::sql_quote_I(qccon, dim)
+    qnew <- khtools::sql_quote_I(qccon, "newcube")
+
+    # Antall unike nivåer, inkludert NULL
+    sql <- sprintf(
+    "SELECT COUNT(DISTINCT %s) +
+    CASE WHEN COUNT(*) > COUNT(%s) THEN 1 ELSE 0 END AS n
+    FROM %s",
+    qdim, qdim, qnew
+    )
+
+    data.table::set(out, i = i, j = "N levels",
+                    value = as.integer(DBI::dbGetQuery(qccon, sql)$n)
+    )
+
+    if(!has.old) next
+
+    # Dimensjon finnes bare i newcube
+    if(!dim %in% old.cols){
+
+      sql <- sprintf(
+        "SELECT DISTINCT %s AS level
+         FROM %s
+         ORDER BY level",
+        qdim, qnew
+      )
+
+      if(dim == "GEO"){
+        geo.new <- as.character(DBI::dbGetQuery(qccon, sql)$level)
+        if(length(geo.new)){
+          data.table::set(out, i = i, j = "New levels", "Se egen liste")
+        }
+      } else {
+        sql <- sprintf(
+        "SELECT STRING_AGG(
+           COALESCE(CAST(level AS VARCHAR), 'NA'),
+           ', ' ORDER BY level
+         ) AS levels
+         FROM (%s)",
+        sql)
+
+        levels <- DBI::dbGetQuery(qccon, sql)$levels
+
+        data.table::set(out, i = i, j = "New levels",
+                        value = ifelse(is.na(levels), "", levels))
+      }
+      next
     }
 
-    out[["New levels"]] <- new_lev
-    out[["Expired levels"]] <- exp_lev
+    qold <- khtools::sql_quote_I(qccon, "oldcube")
+
+    # Finn nye og utgåtte nivåer
+    sql.new <- sprintf(
+      "SELECT DISTINCT %s AS level FROM %s
+      EXCEPT SELECT DISTINCT %s AS level FROM %s",
+      qdim, qnew, qdim, qold
+    )
+
+    sql.old <- sprintf(
+      "SELECT DISTINCT %s AS level FROM %s
+     EXCEPT
+     SELECT DISTINCT %s AS level FROM %s",
+      qdim, qold, qdim, qnew
+    )
+
+    # GEO: skriv ut egne lister
+    if(dim == "GEO"){
+
+      geo.new <- as.character(DBI::dbGetQuery(
+        qccon, sprintf("SELECT level FROM (%s) ORDER BY level", sql.new)
+      )$level)
+
+      geo.old <- as.character(DBI::dbGetQuery(
+        qccon, sprintf("SELECT level FROM (%s) ORDER BY level", sql.old)
+      )$level)
+
+      if(length(geo.new)){
+        data.table::set(out, i = i, j = "New levels", "Se egen liste")
+      }
+
+      if(length(geo.old)){
+        data.table::set(out, i = i, j = "Expired levels", "Se egen liste")
+      }
+
+      next
+    }
+
+    # Øvrige dimensjoner: samle nivåene som tekst
+    sql <- sprintf(
+      "SELECT
+       (SELECT STRING_AGG(
+          COALESCE(CAST(level AS VARCHAR), 'NA'),
+          ', ' ORDER BY level
+        ) FROM (%s)) AS newlevels,
+       (SELECT STRING_AGG(
+          COALESCE(CAST(level AS VARCHAR), 'NA'),
+          ', ' ORDER BY level
+        ) FROM (%s)) AS oldlevels",
+      sql.new, sql.old
+    )
+
+    levels <- DBI::dbGetQuery(qccon, sql)
+
+    data.table::set(out, i = i, j = "New levels",
+                    value = ifelse(is.na(levels$newlevels), "", levels$newlevels))
+
+    data.table::set(out, i = i, j = "Expired levels",
+                    value = ifelse(is.na(levels$oldlevels), "", levels$oldlevels))
   }
-  return(data.table::as.data.table(out))
+
+  if(length(geo.new) || length(geo.old)){
+
+    n <- max(length(geo.new), length(geo.old))
+
+    length(geo.new) <- n
+    length(geo.old) <- n
+
+    geo.diff <- data.table::data.table(
+      `Ny GEO` = geo.new,
+      `Utgått GEO` = geo.old
+    )
+
+    utils::View(geo.diff, title = "Nye og utgåtte GEO-koder")
+  }
+
+    return(out[])
 }
